@@ -1,30 +1,23 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import AppKit
-import ApplicationServices
 import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
-@objc(SKeyDashboard)
-final class Dashboard: NSObject {
-    @objc static let shared = Dashboard()
+final class Dashboard {
     private let hud = HUD()
-    private let appearance = AppearanceStore(defaults: UserDefaults(suiteName: "com.sussydev.skey") ?? .standard)
+    private let appearance = AppearanceStore()
     private let status = SettingsStatus()
     private var window: NSWindow?
     private weak var menuButton: NSStatusBarButton?
-    private var activeObserver: NSObjectProtocol?
+    private let requestTypingPermission: () -> Void
 
-    override init() {
-        super.init()
+    init(requestTypingPermission: @escaping () -> Void) {
+        self.requestTypingPermission = requestTypingPermission
         appearance.onChange = { [weak self] in self?.appearanceChanged() }
-        activeObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
-        ) { [weak self] _ in self?.refreshShortcut() }
     }
 
-    @objc(synchronizeMode:button:announce:) func synchronize(mode value: Int, button: NSStatusBarButton?, announce: Bool) {
-        guard let mode = Mode(rawValue: value) else { return }
+    func synchronize(mode: Mode, button: NSStatusBarButton?, announce: Bool) {
         menuButton = button
         status.mode = mode
         updateMenuButton()
@@ -55,26 +48,14 @@ final class Dashboard: NSObject {
         if !appearance.settings.hud.enabled { hud.hide() }
     }
 
-    private func refreshShortcut() {
-        status.permissionGranted = AXIsProcessTrusted()
-        var count: UInt32 = 0
-        guard CGGetEventTapList(0, nil, &count) == .success, count > 0 else {
-            status.shortcutReady = false
-            return
-        }
-        var taps = [CGEventTapInformation](repeating: CGEventTapInformation(), count: Int(count))
-        guard CGGetEventTapList(count, &taps, &count) == .success else {
-            status.shortcutReady = false
-            return
-        }
-        let taggedEvents = CGEventMask(1) << CGEventType.flagsChanged.rawValue
-        status.shortcutReady = taps.prefix(Int(count)).contains {
-            $0.tappingProcess == getpid() && $0.enabled && $0.eventsOfInterest & taggedEvents != 0
-        }
+    func updateKeyboardStatus(ready: Bool, trusted: Bool, layoutActive: Bool) {
+        if status.shortcutReady != ready { status.shortcutReady = ready }
+        if status.permissionGranted != trusted { status.permissionGranted = trusted }
+        if status.layoutActive != layoutActive { status.layoutActive = layoutActive }
     }
 
-    @objc func openSettings() {
-        refreshShortcut()
+    func openSettings(page: SettingsPage? = nil) {
+        if let page { status.page = page }
         if window == nil {
             let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 882, height: 560),
                                  styleMask: [.titled, .closable, .resizable, .miniaturizable],
@@ -92,7 +73,7 @@ final class Dashboard: NSObject {
                     self.hud.show(mode, using: self.appearance)
                 },
                 chooseIcon: { [weak self] mode in self?.chooseIcon(mode) },
-                enableShortcut: { [weak self] in self?.enableShortcut() }
+                enableShortcut: requestTypingPermission
             ))
             if #available(macOS 13, *) { hosting.sizingOptions = [] }
             hosting.frame = container.bounds
@@ -105,12 +86,6 @@ final class Dashboard: NSObject {
         NSApp.activate(ignoringOtherApps: true)
         if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         window?.makeKeyAndOrderFront(nil)
-    }
-
-    private func enableShortcut() {
-        let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-        _ = AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
-        refreshShortcut()
     }
 
     private func chooseIcon(_ mode: Mode) {

@@ -19,7 +19,7 @@ enum SettingsPage: String, CaseIterable {
         case .theme: return "Chọn bảng màu cho SKey hoặc phối màu riêng."
         case .notification: return "Chỉnh cách thông báo xuất hiện khi đổi ngôn ngữ."
         case .icons: return "Đặt ảnh và nhãn riêng cho từng ngôn ngữ."
-        case .shortcut: return "Đổi chế độ gõ của EVKey bằng bàn phím."
+        case .shortcut: return "Đổi giữa tiếng Việt và tiếng Anh bằng bàn phím."
         }
     }
 
@@ -34,27 +34,27 @@ enum SettingsPage: String, CaseIterable {
 }
 
 final class SettingsStatus: ObservableObject {
+    @Published var page: SettingsPage = .theme
     @Published var mode: Mode = .english
     @Published var shortcutReady = false
     @Published var permissionGranted = false
+    @Published var layoutActive = true
     @Published var error: String?
 }
 
 struct SettingsView: View {
     @ObservedObject var appearance: AppearanceStore
     @ObservedObject var status: SettingsStatus
-    var initialPage: SettingsPage = .theme
     let previewHUD: (Mode) -> Void
     let chooseIcon: (Mode) -> Void
     let enableShortcut: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var selectedPage: SettingsPage?
     @State private var previewMode: Mode = .vietnamese
     @State private var namingPalette = false
     @State private var paletteName = ""
 
-    private var page: SettingsPage { selectedPage ?? initialPage }
+    private var page: SettingsPage { status.page }
     private var dark: Bool { colorScheme == .dark }
     private var accent: Color { appearance.settings.palette.accent.color }
     private var background: Color { RGB(dark ? 0x181D1E : 0xFAFBF9).color }
@@ -91,7 +91,7 @@ struct SettingsView: View {
             VStack(spacing: 5) {
                 ForEach(SettingsPage.allCases, id: \.self) { item in
                     Button {
-                        selectedPage = item
+                        status.page = item
                     } label: {
                         Label(item.title, systemImage: item.symbol)
                             .font(.system(size: 13, weight: page == item ? .semibold : .medium))
@@ -421,16 +421,21 @@ struct SettingsView: View {
                 keycap("⇧", name: "Shift")
             }
             Text(status.shortcutReady ? "Phím tắt đã sẵn sàng." :
-                    status.permissionGranted ? "Quyền đã bật. Thoát và mở lại SKey để bộ gõ nhận phím tắt." :
+                    status.permissionGranted ? "SKey chưa nhận được sự kiện bàn phím. Kiểm tra Giám sát đầu vào và thử lại." :
                     "Cấp quyền Trợ năng cho SKey để bộ gõ nhận phím tắt.")
                 .font(.system(size: 13))
                 .fixedSize(horizontal: false, vertical: true)
-            Text("Phím mặc định là Command + Shift. Bạn có thể đổi tổ hợp trong cài đặt bộ gõ.")
+            Text("Nhấn Command và Shift, sau đó thả cả hai phím để đổi ngôn ngữ.")
                 .font(.system(size: 12)).foregroundColor(muted)
                 .fixedSize(horizontal: false, vertical: true)
+            if !status.layoutActive {
+                Text("Chọn bàn phím ABC trong menu nguồn nhập của macOS để bật bộ gõ SKey.")
+                    .font(.system(size: 12)).foregroundColor(muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if !status.shortcutReady {
                 HStack {
-                    Button("Yêu cầu quyền Trợ năng", action: enableShortcut)
+                    Button(status.permissionGranted ? "Kiểm tra quyền bàn phím" : "Yêu cầu quyền Trợ năng", action: enableShortcut)
                     if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
                         Link("Mở cài đặt quyền", destination: url)
                     }
