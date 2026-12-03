@@ -32,6 +32,8 @@ static NSInteger lastMode = -1;
 static __weak NSMenu *configuredMenu;
 static NSMenuItem *englishItem;
 static NSMenuItem *vietnameseItem;
+static NSMenuItem *dashboardItem;
+static NSMenuItem *engineSettingsItem;
 
 static NSInteger engineMode() {
     return *reinterpret_cast<const int32_t *>(engineImage + languageOffset);
@@ -52,9 +54,14 @@ static void updateDashboard() {
     [SKeyDashboard.shared synchronizeMode:mode button:engineStatusItem().button announce:announce];
 }
 
+static void configureMenu();
+
 static void updateIcon(id receiver, SEL selector) {
     originalUpdateIcon(receiver, selector);
-    dispatch_async(dispatch_get_main_queue(), ^{ updateDashboard(); });
+    dispatch_async(dispatch_get_main_queue(), ^{
+        configureMenu();
+        updateDashboard();
+    });
 }
 
 static void selectEngineMode(NSInteger target) {
@@ -89,17 +96,42 @@ static NSMenuItem *menuItem(NSString *title, SEL selector, NSInteger tag) {
 }
 
 static void configureMenu() {
-    NSStatusItem *item = engineStatusItem();
-    NSMenu *menu = item.menu;
+    NSMenu *menu = engineStatusItem().menu;
     if (menu == nil || configuredMenu == menu) return;
     if (actions == nil) actions = [SKeyMenuActions new];
     englishItem = menuItem(@"Tiếng Anh", @selector(selectLanguage:), 0);
     vietnameseItem = menuItem(@"Tiếng Việt", @selector(selectLanguage:), 1);
-    [menu insertItem:menuItem(@"Giao diện SKey…", @selector(settings:), 0) atIndex:0];
+
+    // Keep the engine's settings action available for its typing options.
+    for (NSMenuItem *item in menu.itemArray) {
+        if (item.action == sel_registerName("mnSetting")) {
+            engineSettingsItem = item;
+            engineSettingsItem.title = @"Cài đặt bộ gõ…";
+            break;
+        }
+    }
+    dashboardItem = menuItem(@"Cài đặt SKey…", @selector(settings:), 0);
+    dashboardItem.keyEquivalent = @",";
+    [menu insertItem:dashboardItem atIndex:0];
     [menu insertItem:vietnameseItem atIndex:1];
     [menu insertItem:englishItem atIndex:2];
     [menu insertItem:NSMenuItem.separatorItem atIndex:3];
     configuredMenu = menu;
+}
+
+static BOOL showDashboardOnReopen(id delegate, SEL selector, NSApplication *app, BOOL hasVisibleWindows) {
+    [SKeyDashboard.shared openSettings];
+    return NO;
+}
+
+static void installReopenAction() {
+    Class delegate = object_getClass(NSApp.delegate);
+    SEL selector = @selector(applicationShouldHandleReopen:hasVisibleWindows:);
+    struct objc_method_description description =
+        protocol_getMethodDescription(@protocol(NSApplicationDelegate), selector, NO, YES);
+    if (delegate != Nil && description.types != nullptr) {
+        class_addMethod(delegate, selector, reinterpret_cast<IMP>(showDashboardOnReopen), description.types);
+    }
 }
 
 static void prepareEngine() {
@@ -138,15 +170,33 @@ static void startBridge() {
                 if (updateIconMethod == nullptr) return;
                 configureMenu();
                 updateDashboard();
+                installReopenAction();
 #if SKEY_VERIFY_ENGINE
                 NSInteger initial = engineMode();
                 selectEngineMode(1 - initial);
                 BOOL switched = engineMode() == 1 - initial;
                 selectEngineMode(initial);
                 BOOL restored = engineMode() == initial;
-                NSLog(@"SKey engine test: initial=%ld switched=%d restored=%d menu=%d",
-                      (long)initial, switched, restored, configuredMenu != nil);
-                exit(switched && restored && configuredMenu != nil ? 0 : 1);
+                BOOL nativeOptions = engineSettingsItem.action == sel_registerName("mnSetting");
+                BOOL settingsSent = dashboardItem == configuredMenu.itemArray.firstObject &&
+                    [NSApp sendAction:dashboardItem.action to:dashboardItem.target from:dashboardItem];
+                NSPredicate *dashboardPredicate = [NSPredicate predicateWithBlock:^BOOL(NSWindow *candidate, NSDictionary *bindings) {
+                    return [candidate.identifier isEqualToString:@"SKeyDashboard"];
+                }];
+                NSArray<NSWindow *> *dashboardWindows = [NSApp.windows filteredArrayUsingPredicate:dashboardPredicate];
+                BOOL customWindow = dashboardWindows.count == 1 && dashboardWindows.firstObject.visible;
+                [dashboardWindows.firstObject close];
+                id<NSApplicationDelegate> delegate = NSApp.delegate;
+                BOOL didReopen = [delegate respondsToSelector:@selector(applicationShouldHandleReopen:hasVisibleWindows:)] &&
+                    ![delegate applicationShouldHandleReopen:NSApp hasVisibleWindows:NO] &&
+                    dashboardWindows.firstObject.visible;
+                NSLog(@"SKey integration: switched=%d restored=%d menu=%d dashboard=%d reopen=%d engineSettings=%d",
+                      switched, restored, settingsSent, customWindow, didReopen, nativeOptions);
+                exit(switched && restored && settingsSent && customWindow && didReopen && nativeOptions ? 0 : 1);
+#else
+                if ([NSProcessInfo.processInfo.arguments containsObject:@"--show-settings"]) {
+                    [SKeyDashboard.shared openSettings];
+                }
 #endif
             });
         }];

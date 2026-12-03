@@ -12,7 +12,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent
 SOURCE_HASH = "2d03e2be0b94d819b0ccd83b4f10314db9063593c53ce37291c58017c947bb68"
-VERSION = "0.4.0"
+VERSION = "0.4.1"
 LIBRARY = "@executable_path/../Frameworks/SKeyFeatures.dylib"
 PATCHES = {
     0x0100000C: (0x179E4, bytes.fromhex("cd a8 00 94"), bytes.fromhex("1f 20 03 d5")),
@@ -108,7 +108,7 @@ def build(source, output, icon, verify_engine=False):
             bundle_id += ".verify"
         info.update(CFBundleName="SKey", CFBundleDisplayName="SKey",
                     CFBundleIdentifier=bundle_id, CFBundleShortVersionString=VERSION,
-                    CFBundleVersion="10", LSMinimumSystemVersion="12.0")
+                    CFBundleVersion="11", LSMinimumSystemVersion="12.0")
         if icon is not None:
             add_brand(icon, contents / "Resources", temporary)
             info["CFBundleIconFile"] = "SKey.icns"

@@ -79,7 +79,8 @@ final class Dashboard: NSObject {
             let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 882, height: 560),
                                  styleMask: [.titled, .closable, .resizable, .miniaturizable],
                                  backing: .buffered, defer: false)
-            panel.title = "Giao diện SKey"
+            panel.title = "Cài đặt SKey"
+            panel.identifier = NSUserInterfaceItemIdentifier("SKeyDashboard")
             panel.isReleasedWhenClosed = false
             panel.contentMinSize = NSSize(width: 790, height: 460)
             panel.appearance = appearance.settings.window.native
@@ -102,6 +103,7 @@ final class Dashboard: NSObject {
             panel.center()
         }
         NSApp.activate(ignoringOtherApps: true)
+        if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         window?.makeKeyAndOrderFront(nil)
     }
 

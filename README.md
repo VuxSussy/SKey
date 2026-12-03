@@ -16,8 +16,8 @@ open build/SKey.app
 ## Sử dụng
 
 - Thoát các bộ gõ khác và chọn nguồn nhập ABC trên macOS trước khi mở SKey.
-- Chọn **Tiếng Việt** hoặc **Tiếng Anh** từ menu SKey. Mở **Giao diện SKey…** để tùy chỉnh.
-- Để dùng phím tắt mặc định `⌘⇧`, vào **Giao diện SKey → Phím tắt → Yêu cầu quyền Trợ năng**, bật quyền cho đúng gói SKey rồi thoát và mở lại.
+- Chọn **Tiếng Việt** hoặc **Tiếng Anh** từ menu SKey. Mở **Cài đặt SKey…** để tùy chỉnh giao diện, thông báo và biểu tượng. Mục **Cài đặt bộ gõ…** mở tùy chọn kiểu gõ và các tính năng của EVKey.
+- Để dùng phím tắt mặc định `⌘⇧`, vào **Cài đặt SKey → Phím tắt → Yêu cầu quyền Trợ năng**, bật quyền cho đúng gói SKey rồi thoát và mở lại.
 
 ## Tùy chỉnh
 
