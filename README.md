@@ -1,22 +1,31 @@
 # SKey
 
-SKey là ứng dụng thanh menu macOS của SussyDev để chuyển giữa ABC và Telex đơn giản. Khi nguồn nhập đổi, màn hình hiện **V** hoặc **E**. Trong bảng cài đặt, bạn có thể đổi màu nền thông báo, chọn chế độ sáng/tối và đặt ảnh riêng cho từng ngôn ngữ.
+SKey dùng bộ gõ của [EVKey 3.3.8](https://github.com/lamquangminh/EVKey), với bảng tùy chỉnh SussyDev và thông báo V/E khi đổi chế độ.
 
-SKey dùng nguồn nhập tích hợp của macOS. Ứng dụng chuyển nguồn nhập qua API hệ thống và hiển thị trạng thái macOS đang báo.
+## Build trên máy
+
+Cần macOS 12 trở lên, Xcode Command Line Tools, Python 3 và bản EVKey 3.3.8 Universal do bạn cung cấp. Công cụ kiểm tra SHA-256 của tệp thực thi trước khi tích hợp.
+
+```sh
+python3 build.py /Applications/EVKey.app
+open build/SKey.app
+```
+
+Đường dẫn trong ví dụ trỏ tới gói EVKey gốc đã cài trên máy. Gói tạo ra chạy trên Apple Silicon và Intel, được ký ad hoc để dùng cục bộ. Có thể truyền `--brand-icon` với đường dẫn ảnh PNG vuông.
 
 ## Sử dụng
 
-- Mở **SKey.app** rồi chọn **Tiếng Việt** hoặc **Tiếng Anh** từ biểu tượng thanh menu.
-- Để dùng `⌘⇧`, mở **Cài đặt SKey → Bật phím tắt** và cấp quyền **Giám sát đầu vào**. Sau đó nhấn rồi thả cả hai phím.
-- Khi dùng một bộ gõ khác, hãy thoát bộ gõ đó trước để nguồn nhập được điều khiển nhất quán.
+- Thoát các bộ gõ khác và chọn nguồn nhập ABC trên macOS trước khi mở SKey.
+- Chọn **Tiếng Việt** hoặc **Tiếng Anh** từ menu SKey. Mở **Giao diện SKey…** để tùy chỉnh.
+- Để dùng phím tắt mặc định `⌘⇧`, vào **Giao diện SKey → Phím tắt → Yêu cầu quyền Trợ năng**, bật quyền cho đúng gói SKey rồi thoát và mở lại.
 
-## Build
+## Tùy chỉnh
 
-Cần macOS 12 trở lên và Xcode Command Line Tools. Build tạo gói Universal cho Apple Silicon và Intel.
+- **Giao diện** có chế độ sáng, tối hoặc theo hệ thống, bốn bảng màu có sẵn và màu riêng cho giao diện cũng như từng ngôn ngữ. Bạn có thể đặt tên và lưu phối màu để dùng lại.
+- **Thông báo** cho phép chọn ba kiểu hiển thị, chỉnh vị trí, kích thước, thời gian hiện và hiệu ứng mờ dần hoặc tắt thông báo.
+- **Biểu tượng** cho phép dùng ảnh riêng hoặc chữ trên thanh menu, chọn ảnh riêng trong thông báo và đặt nhãn cho từng ngôn ngữ.
+- **Xem trước** cập nhật khi bạn chỉnh. Nút **Thử trên màn hình** hiện thông báo mẫu mà không đổi nguồn nhập.
 
-```sh
-./build.sh
-build/SKey.app/Contents/MacOS/SKey --self-test
-```
+## Giấy phép
 
-Mã nguồn sử dụng [AGPL-3.0-only](LICENSE). Biểu tượng thương hiệu là tài sản của SussyDev.
+Mã giao diện, tích hợp và công cụ build SKey dùng [AGPL-3.0-only](LICENSE). Bộ gõ EVKey thuộc về Lâm Quang Minh và được lấy từ gói đã cài trên máy người dùng. Repo và bản phát hành mã nguồn chỉ chứa phần mã SKey. Biểu tượng thương hiệu là tài sản của SussyDev.
