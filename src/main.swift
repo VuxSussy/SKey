@@ -21,9 +21,14 @@ final class SKeyApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(item("Thoát SKey", action: #selector(quit), key: "q"))
         statusItem.menu = menu
 
-        keyboard.onToggle = { [weak self] in
+        keyboard.onToggle = { [weak self] mode in
             guard let self else { return }
-            self.apply(self.keyboard.mode == .english ? .vietnamese : .english)
+            if mode == nil {
+                self.updateKeyboardStatus()
+                self.dashboard.openSettings(page: .shortcut)
+            } else {
+                self.syncMode(announce: true)
+            }
         }
         keyboard.onStateChange = { [weak self] in self?.updateKeyboardStatus() }
         keyboard.start()

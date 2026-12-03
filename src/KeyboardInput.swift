@@ -4,14 +4,18 @@ import ApplicationServices
 import Carbon
 import CoreGraphics
 
+/// Command+Shift pressed together, with no other key, toggles the language the moment either key is released.
+/// Holding one of them and tapping the other again toggles again, so fast repeated switching never gets lost.
 struct ModifierChord {
+    private static let chord: CGEventFlags = [.maskCommand, .maskShift]
     private var armed = false
     private var cancelled = false
 
     mutating func update(_ type: CGEventType, flags: CGEventFlags) -> Bool {
         let modifiers = flags.intersection([.maskCommand, .maskShift, .maskControl, .maskAlternate, .maskSecondaryFn])
         if type == .keyDown {
-            if !modifiers.isEmpty { cancelled = true }
+            // Command+Shift+4 and other shortcuts are not a language switch.
+            if !modifiers.isEmpty { cancelled = true; armed = false }
             return false
         }
         if modifiers.isEmpty {
@@ -19,49 +23,48 @@ struct ModifierChord {
             self = ModifierChord()
             return toggle
         }
-        if !modifiers.intersection([.maskControl, .maskAlternate, .maskSecondaryFn]).isEmpty { cancelled = true }
-        if modifiers == [.maskCommand, .maskShift] && !cancelled { armed = true }
-        return false
+        if !modifiers.intersection([.maskControl, .maskAlternate, .maskSecondaryFn]).isEmpty {
+            cancelled = true
+            armed = false
+            return false
+        }
+        if modifiers == Self.chord {
+            if !cancelled { armed = true }
+            return false
+        }
+        // One of the two keys was released while the other is still held.
+        let toggle = armed && !cancelled
+        armed = false
+        return toggle
     }
 }
 
-enum BrowserEditContext: Equatable {
-    case plain
-    case clearCompletion
-    case unsafe
+/// Runs the event tap on its own thread so a busy main thread (SwiftUI, menus) never delays typing.
+private final class TapThread: Thread {
+    private let started = DispatchSemaphore(value: 0)
+    private(set) var runLoop: CFRunLoop?
 
-    static func assess(value: String, range: CFRange, previous: String) -> Self {
-        let field = value as NSString
-        guard range.location >= 0, range.length >= 0,
-              range.location <= field.length, range.length <= field.length - range.location else { return .unsafe }
-        let previousLength = previous.utf16.count
-        guard previousLength > 0, range.location >= previousLength,
-              field.substring(with: NSRange(location: range.location - previousLength,
-                                            length: previousLength)) == previous else { return .unsafe }
-        if range.length == 0 { return .plain }
-        return range.location + range.length == field.length ? .clearCompletion : .unsafe
+    override init() {
+        super.init()
+        name = "SKey.EventTap"
+        qualityOfService = .userInteractive
     }
 
-    static func focusedField(pid: pid_t, previous: String) -> Self {
-        let application = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(application, 0.012)
-        var focusedRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(application, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
-              let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else { return .plain }
-        let field = focusedRef as! AXUIElement
-        AXUIElementSetMessagingTimeout(field, 0.012)
-        var role: CFTypeRef?
-        var rangeRef: CFTypeRef?
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(field, kAXRoleAttribute as CFString, &role) == .success,
-              (role as? String) == kAXTextFieldRole || (role as? String) == kAXComboBoxRole,
-              AXUIElementCopyAttributeValue(field, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
-              let rangeRef, CFGetTypeID(rangeRef) == AXValueGetTypeID() else { return .plain }
-        var range = CFRange()
-        guard AXValueGetValue(rangeRef as! AXValue, .cfRange, &range),
-              AXUIElementCopyAttributeValue(field, kAXValueAttribute as CFString, &value) == .success,
-              let text = value as? String else { return .plain }
-        return assess(value: text, range: range, previous: previous)
+    func launch() -> CFRunLoop? {
+        if runLoop == nil {
+            start()
+            started.wait()
+        }
+        return runLoop
+    }
+
+    override func main() {
+        runLoop = CFRunLoopGetCurrent()
+        // A distant timer keeps the run loop alive while no tap is installed.
+        let keepAlive = CFRunLoopTimerCreateWithHandler(nil, .greatestFiniteMagnitude, 0, 0, 0) { _ in }
+        CFRunLoopAddTimer(runLoop, keepAlive, .commonModes)
+        started.signal()
+        while true { CFRunLoopRun() }
     }
 }
 
@@ -69,32 +72,58 @@ enum BrowserEditContext: Equatable {
 final class KeyboardInput {
     private static let generated: Int64 = 0x534b45593035
     private static let browserIDs: Set<String> = [
-        "app.zen-browser.zen", "org.mozilla.firefox", "org.mozilla.firefoxdeveloperedition",
-        "com.apple.Safari", "com.google.Chrome", "com.brave.Browser", "com.microsoft.edgemac"
+        "app.zen-browser.zen", "org.mozilla.firefox", "org.mozilla.firefoxdeveloperedition", "org.mozilla.nightly",
+        "com.apple.Safari", "com.apple.SafariTechnologyPreview", "com.google.Chrome", "com.google.Chrome.canary",
+        "com.google.Chrome.beta", "org.chromium.Chromium", "com.brave.Browser", "com.microsoft.edgemac",
+        "company.thebrowser.Browser", "com.operasoftware.Opera", "com.vivaldi.Vivaldi", "com.coccoc.Coccoc"
     ]
+    /// Apps that read keys through a terminal; their readers can merge a fast burst of edits, so keys go one by one.
+    private static let terminalIDs: Set<String> = [
+        "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "com.github.wez.wezterm",
+        "io.alacritty", "org.alacritty", "net.kovidgoyal.kitty", "dev.warp.Warp-Stable", "co.zeit.hyper",
+        "com.microsoft.VSCode", "com.todesktop.230313mzl4w4u92", "dev.zed.Zed", "com.jetbrains.intellij"
+    ]
+    /// Typed over a selected autocompletion, then erased, so browser suggestions never swallow a backspace.
+    static let completionBreaker = "\u{202F}"
 
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var composer = TelexComposer()
     private var chord = ModifierChord()
     private var suppressedKeys: Set<Int64> = []
-    private var frontApp: NSRunningApplication?
+    private var frontIsBrowser = false
+    private var frontIsTerminal = false
+    private let lock = NSLock()
+    private let tapThread = TapThread()
     private var frontObserver: NSObjectProtocol?
     private var inputObserver: NSObjectProtocol?
     private var hasLayout = false
     private var receivesKeyboard = false
     private let events = CGEventSource(stateID: .privateState)
 
-    var onToggle: (() -> Void)?
+    /// Called on the main thread after the shortcut. nil: Vietnamese needs an ABC-style keyboard layout first.
+    var onToggle: ((Mode?) -> Void)?
     var onStateChange: (() -> Void)?
-    var mode: Mode = .english {
-        didSet {
-            if oldValue != mode { composer.reset() }
+    private var currentMode: Mode = .english
+    var mode: Mode {
+        get { locked { currentMode } }
+        set {
+            locked {
+                if currentMode != newValue { composer.reset() }
+                currentMode = newValue
+            }
         }
     }
 
+    @discardableResult
+    private func locked<T>(_ body: () -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body()
+    }
+
     var isReady: Bool {
-        guard let tap else { return false }
+        guard let tap = locked({ tap }) else { return false }
         return receivesKeyboard && CFMachPortIsValid(tap) && CGEvent.tapIsEnabled(tap: tap) && AXIsProcessTrusted()
     }
 
@@ -102,13 +131,20 @@ final class KeyboardInput {
 
     func start() {
         if frontObserver == nil {
-            frontApp = NSWorkspace.shared.frontmostApplication
+            let front = NSWorkspace.shared.frontmostApplication
+            frontIsBrowser = Self.isBrowser(front)
+            frontIsTerminal = Self.isTerminal(front)
             frontObserver = NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
             ) { [weak self] note in
-                self?.frontApp = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                self?.composer.reset()
-                self?.chord = ModifierChord()
+                guard let self else { return }
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                self.locked {
+                    self.frontIsBrowser = Self.isBrowser(app)
+                    self.frontIsTerminal = Self.isTerminal(app)
+                    self.composer.reset()
+                    self.chord = ModifierChord()
+                }
             }
             updateLayout()
             inputObserver = DistributedNotificationCenter.default().addObserver(
@@ -119,16 +155,19 @@ final class KeyboardInput {
         refreshTap()
     }
 
+    private static func isTerminal(_ app: NSRunningApplication?) -> Bool {
+        guard let id = app?.bundleIdentifier else { return false }
+        return terminalIDs.contains(id)
+    }
+
+    private static func isBrowser(_ app: NSRunningApplication?) -> Bool {
+        guard let id = app?.bundleIdentifier else { return false }
+        return browserIDs.contains(id)
+    }
+
     func refreshTap() {
-        guard !isReady else { return }
-        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
-        if let tap { CFMachPortInvalidate(tap) }
-        tap = nil
-        source = nil
-        receivesKeyboard = false
-        composer.reset()
-        chord = ModifierChord()
-        suppressedKeys.removeAll()
+        guard !isReady, let loop = tapThread.launch() else { return }
+        removeTap(from: loop)
         guard AXIsProcessTrusted(), CGPreflightPostEventAccess() else { return }
 
         let kinds: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
@@ -141,17 +180,30 @@ final class KeyboardInput {
                 return keyboard.handle(proxy: proxy, type: type, event: event) ? Unmanaged.passUnretained(event) : nil
             }, userInfo: Unmanaged.passUnretained(self).toOpaque()),
             let runLoopSource = CFMachPortCreateRunLoopSource(nil, port, 0) else { return }
-        tap = port
-        source = runLoopSource
-        CFRunLoopAddSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
+        locked {
+            tap = port
+            source = runLoopSource
+        }
+        CFRunLoopAddSource(loop, runLoopSource, .commonModes)
+        CFRunLoopWakeUp(loop)
         CGEvent.tapEnable(tap: port, enable: true)
         receivesKeyboard = hasKeyboardEvents()
-        if !receivesKeyboard {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
-            CFMachPortInvalidate(port)
+        if !receivesKeyboard { removeTap(from: loop) }
+    }
+
+    private func removeTap(from loop: CFRunLoop) {
+        let (oldTap, oldSource) = locked { () -> (CFMachPort?, CFRunLoopSource?) in
+            let old = (tap, source)
             tap = nil
             source = nil
+            composer.reset()
+            chord = ModifierChord()
+            suppressedKeys.removeAll()
+            return old
         }
+        receivesKeyboard = false
+        if let oldSource { CFRunLoopRemoveSource(loop, oldSource, .commonModes) }
+        if let oldTap { CFMachPortInvalidate(oldTap) }
     }
 
     private func hasKeyboardEvents() -> Bool {
@@ -175,14 +227,18 @@ final class KeyboardInput {
         } else {
             isLayout = false
         }
-        if hasLayout != isLayout {
+        let changed = locked { () -> Bool in
+            guard hasLayout != isLayout else { return false }
             hasLayout = isLayout
             composer.reset()
-            onStateChange?()
+            return true
         }
+        if changed { onStateChange?() }
     }
 
     private func handle(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             composer.reset()
             chord = ModifierChord()
@@ -196,11 +252,14 @@ final class KeyboardInput {
         if type == .keyUp { return suppressedKeys.remove(code) == nil }
         if type == .flagsChanged || type == .keyDown {
             if chord.update(type, flags: event.flags) {
+                // Switch here, before the next key arrives, instead of waiting for the main thread.
                 composer.reset()
-                DispatchQueue.main.async { [weak self] in self?.onToggle?() }
+                let next: Mode? = currentMode == .vietnamese ? .english : (hasLayout ? .vietnamese : nil)
+                if let next { currentMode = next }
+                DispatchQueue.main.async { [weak self] in self?.onToggle?(next) }
             }
         }
-        guard type == .keyDown, mode == .vietnamese, hasLayout, !IsSecureEventInputEnabled(),
+        guard type == .keyDown, currentMode == .vietnamese, hasLayout, !IsSecureEventInputEnabled(),
               event.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskSecondaryFn]).isEmpty else {
             if type != .flagsChanged { composer.reset() }
             return true
@@ -218,24 +277,19 @@ final class KeyboardInput {
             composer.reset()
             return true
         }
-        guard case let .rewrite(delete, insertion, previous) = composer.push(typed) else { return true }
+        guard case let .rewrite(delete, insertion, _) = composer.push(typed) else { return true }
 
-        var extraDelete = 0
-        if let app = frontApp, let id = app.bundleIdentifier, Self.browserIDs.contains(id), delete > 0 {
-            switch BrowserEditContext.focusedField(pid: app.processIdentifier, previous: previous) {
-            case .plain: break
-            case .clearCompletion: extraDelete = 1
-            case .unsafe: composer.reset(); return true
-            }
-        }
-
-        guard let events, let ready = Self.replacementEvents(delete: delete + extraDelete, text: insertion,
+        guard let events, let ready = Self.replacementEvents(delete: delete, text: insertion,
+                                                              breakCompletion: frontIsBrowser && delete > 0,
                                                               timestamp: event.timestamp, source: events) else {
             composer.reset()
             return true
         }
         suppressedKeys.insert(code)
-        for output in ready { output.tapPostEvent(proxy) }
+        for (index, output) in ready.enumerated() {
+            if frontIsTerminal && index > 0 && output.type == .keyDown { usleep(4_000) }
+            output.tapPostEvent(proxy)
+        }
         return false
     }
 
@@ -247,8 +301,8 @@ final class KeyboardInput {
         return Character(scalar)
     }
 
-    static func replacementEvents(delete: Int, text: String, timestamp: CGEventTimestamp,
-                                  source: CGEventSource) -> [CGEvent]? {
+    static func replacementEvents(delete: Int, text: String, breakCompletion: Bool = false,
+                                  timestamp: CGEventTimestamp, source: CGEventSource) -> [CGEvent]? {
         var result: [CGEvent] = []
         func appendPair(key: CGKeyCode, unicode: String? = nil) -> Bool {
             guard let down = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true),
@@ -265,7 +319,10 @@ final class KeyboardInput {
             result += [down, up]
             return true
         }
-        for _ in 0..<delete {
+        if breakCompletion {
+            guard appendPair(key: CGKeyCode(kVK_ANSI_A), unicode: completionBreaker) else { return nil }
+        }
+        for _ in 0..<(delete + (breakCompletion ? 1 : 0)) {
             guard appendPair(key: CGKeyCode(kVK_Delete)) else { return nil }
         }
         for letter in text {

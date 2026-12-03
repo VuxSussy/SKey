@@ -103,6 +103,7 @@ struct TelexComposer {
         }
 
         word.append(letter)
+        promoteHornedPair()
         relocateTone()
         return KeystrokeEdit.compare(before, text, typed: key)
     }
@@ -142,6 +143,17 @@ struct TelexComposer {
         return true
     }
 
+    /// "uơ" followed by more letters is spelled "ươ" (thuở → thương, người).
+    private mutating func promoteHornedPair() {
+        guard word.count >= 3 else { return }
+        for index in 0..<(word.count - 2)
+        where word[index].base == "u" && word[index].shape == .plain &&
+              word[index + 1].base == "o" && word[index + 1].shape == .horn &&
+              !(index > 0 && word[index - 1].base == "q") {
+            word[index].shape = .horn
+        }
+    }
+
     private mutating func relocateTone() {
         guard let prior = word.compactMap(\.tone).first, let target = toneTarget else { return }
         for index in word.indices { word[index].tone = index == target ? prior : nil }
@@ -157,22 +169,28 @@ struct TelexComposer {
             flipShape(.circumflex, at: [last], repeatedKey: key)
             return true
         }
-        guard key.base == "w", let vowel = vowelRun.last else { return false }
-        let ending = String(word.dropFirst(vowel + 1).map(\.base))
+        guard key.base == "w" else { return false }
+        let vowels = vowelRun
+        guard let lastVowel = vowels.last else { return false }
+        let ending = String(word.dropFirst(lastVowel + 1).map(\.base))
         guard Self.endings.contains(ending) else { return false }
-        switch word[vowel].base {
-        case "a":
-            flipShape(.breve, at: [vowel], repeatedKey: key)
-        case "u", "o":
-            let vowels = vowelRun
-            if vowel > 0, vowels.contains(vowel - 1), word[vowel - 1].base == "u", word[vowel].base == "o" {
-                flipShape(.horn, at: [vowel - 1, vowel], repeatedKey: key)
-            } else {
-                flipShape(.horn, at: [vowel], repeatedKey: key)
-            }
-        default:
-            return false
+        let bases = vowels.map { word[$0].base }
+        var targets: [Int] = []
+        for (n, index) in vowels.enumerated().dropLast() where bases[n] == "u" && bases[n + 1] == "o" {
+            // "ương", "ười", "rượu": both letters take the horn. A bare final "uơ" (thuở, huơ) keeps a plain u.
+            let o = vowels[n + 1]
+            targets = o < word.count - 1 || word[index].shape == .horn ? [index, o] : [o]
+            break
         }
+        if targets.isEmpty {
+            if bases.starts(with: ["u", "a"]) || bases.starts(with: ["u", "u"]) {
+                targets = [vowels[0]]   // mưa, cứu
+            } else if let index = vowels.last(where: { "aou".contains(word[$0].base) }) {
+                targets = [index]       // hơi, xoăn, gửi
+            }
+        }
+        guard let first = targets.first else { return false }
+        flipShape(word[first].base == "a" ? .breve : .horn, at: targets, repeatedKey: key)
         return true
     }
 

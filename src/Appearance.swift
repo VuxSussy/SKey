@@ -248,10 +248,18 @@ final class AppearanceStore: ObservableObject {
         savedPalettes.removeAll { $0.id == id }
     }
 
-    func icon(_ mode: Mode) -> NSImage? { icons[mode].flatMap(NSImage.init(data:)) }
+    private var decoded: [Mode: NSImage] = [:]
+
+    func icon(_ mode: Mode) -> NSImage? {
+        if let cached = decoded[mode] { return cached.copy() as? NSImage }
+        guard let image = icons[mode].flatMap(NSImage.init(data:)) else { return nil }
+        decoded[mode] = image
+        return image.copy() as? NSImage
+    }
 
     func setIcon(_ data: Data?, for mode: Mode) {
         defaults.set(data, forKey: mode.iconKey)
+        decoded[mode] = nil
         icons[mode] = data
         onChange?()
     }
@@ -322,6 +330,7 @@ final class HUD {
                                 backing: .buffered, defer: false)
     private var dismissal: Timer?
     private var generation = 0
+    private var badge: NSHostingView<HUDBadge>?
 
     init() {
         panel.isOpaque = false
@@ -349,12 +358,23 @@ final class HUD {
         let size = settings.hud.style.size
         let panelSize = CGSize(width: size.width * scale, height: size.height * scale)
         let position = settings.hud.position.origin(size: panelSize, in: screen.visibleFrame, margin: 40)
-        panel.contentView = NSHostingView(rootView: HUDBadge(settings: settings, mode: mode,
-                                                              icon: appearance.icon(mode), scale: scale))
+        let content = HUDBadge(settings: settings, mode: mode, icon: appearance.icon(mode), scale: scale)
+        if let badge {
+            badge.rootView = content
+        } else {
+            let view = NSHostingView(rootView: content)
+            badge = view
+            panel.contentView = view
+        }
         panel.setFrame(CGRect(origin: position, size: panelSize), display: true)
         dismissal?.invalidate()
         generation += 1
         let current = generation
+        // Stop a fade still running from the previous switch, or it would carry on and hide this one.
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            panel.animator().alphaValue = 1
+        }
         panel.alphaValue = 1
         panel.orderFrontRegardless()
 

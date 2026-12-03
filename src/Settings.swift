@@ -425,7 +425,7 @@ struct SettingsView: View {
                     "Cấp quyền Trợ năng cho SKey để bộ gõ nhận phím tắt.")
                 .font(.system(size: 13))
                 .fixedSize(horizontal: false, vertical: true)
-            Text("Nhấn Command và Shift, sau đó thả cả hai phím để đổi ngôn ngữ.")
+            Text("Nhấn Command và Shift, ngôn ngữ đổi ngay khi bạn thả một trong hai phím. Giữ một phím và nhấn lại phím kia để đổi tiếp.")
                 .font(.system(size: 12)).foregroundColor(muted)
                 .fixedSize(horizontal: false, vertical: true)
             if !status.layoutActive {
