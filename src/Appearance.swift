@@ -93,37 +93,241 @@ enum HUDStyle: String, Codable, CaseIterable {
 }
 
 enum HUDPosition: String, Codable, CaseIterable {
-    case top, center, bottom
+    case topLeft, top, topRight, left, center, right, bottomLeft, bottom, bottomRight
 
     var title: String {
         switch self {
+        case .topLeft: return "Trên trái"
         case .top: return "Phía trên"
+        case .topRight: return "Trên phải"
+        case .left: return "Bên trái"
         case .center: return "Chính giữa"
+        case .right: return "Bên phải"
+        case .bottomLeft: return "Dưới trái"
         case .bottom: return "Phía dưới"
+        case .bottomRight: return "Dưới phải"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .topLeft: return "arrow.up.left"
+        case .top: return "arrow.up"
+        case .topRight: return "arrow.up.right"
+        case .left: return "arrow.left"
+        case .center: return "circle.fill"
+        case .right: return "arrow.right"
+        case .bottomLeft: return "arrow.down.left"
+        case .bottom: return "arrow.down"
+        case .bottomRight: return "arrow.down.right"
         }
     }
 
     func origin(size: CGSize, in frame: CGRect, margin: CGFloat) -> CGPoint {
-        let middle = frame.midY - size.height / 2
+        let middleX = frame.midX - size.width / 2
+        let middleY = frame.midY - size.height / 2
+        let x: CGFloat
         let y: CGFloat
         switch self {
-        case .top: y = max(middle, frame.maxY - size.height - margin)
-        case .center: y = middle
-        case .bottom: y = min(middle, frame.minY + margin)
+        case .topLeft, .left, .bottomLeft: x = min(middleX, frame.minX + margin)
+        case .topRight, .right, .bottomRight: x = max(middleX, frame.maxX - size.width - margin)
+        default: x = middleX
         }
-        return CGPoint(x: frame.midX - size.width / 2, y: y)
+        switch self {
+        case .topLeft, .top, .topRight: y = max(middleY, frame.maxY - size.height - margin)
+        case .bottomLeft, .bottom, .bottomRight: y = min(middleY, frame.minY + margin)
+        default: y = middleY
+        }
+        return CGPoint(x: x, y: y)
+    }
+}
+
+enum HUDContent: String, Codable, CaseIterable {
+    case both, icon, label
+
+    var title: String {
+        switch self {
+        case .both: return "Ảnh và chữ"
+        case .icon: return "Chỉ biểu tượng"
+        case .label: return "Chỉ chữ"
+        }
+    }
+}
+
+enum HUDScreen: String, Codable, CaseIterable {
+    case pointer, primary
+    var title: String { self == .pointer ? "Theo con trỏ" : "Màn hình chính" }
+}
+
+enum DashboardDensity: String, Codable, CaseIterable {
+    case compact, standard, spacious
+
+    var title: String {
+        switch self {
+        case .compact: return "Gọn"
+        case .standard: return "Chuẩn"
+        case .spacious: return "Rộng"
+        }
+    }
+
+    var sidebarWidth: CGFloat {
+        switch self {
+        case .compact: return 148
+        case .standard: return 170
+        case .spacious: return 184
+        }
+    }
+
+    var previewWidth: CGFloat {
+        switch self {
+        case .compact: return 226
+        case .standard: return 254
+        case .spacious: return 266
+        }
+    }
+
+    var editorInset: CGFloat {
+        switch self {
+        case .compact: return 20
+        case .standard: return 27
+        case .spacious: return 31
+        }
+    }
+}
+
+enum IconDestination: String, CaseIterable {
+    case menu, notification
+
+    var title: String { self == .menu ? "Thanh menu" : "Thông báo" }
+
+    func key(_ mode: Mode) -> String {
+        self == .menu ? mode.iconKey : "hud." + mode.iconKey
     }
 }
 
 enum MenuMark: String, Codable, CaseIterable {
-    case image, letter, language
+    case image, imageAndText, letter, language
 
     var title: String {
         switch self {
-        case .image: return "Ảnh riêng"
+        case .image: return "Ảnh"
+        case .imageAndText: return "Ảnh + chữ"
         case .letter: return "V / E"
-        case .language: return "VI / EN"
+        case .language: return "Chữ"
         }
+    }
+}
+
+enum AppIconChoice: String, Codable, CaseIterable {
+    case standard, vietnamese, english, custom
+
+    var title: String {
+        switch self {
+        case .standard: return "Mặc định"
+        case .vietnamese: return "Ảnh tiếng Việt"
+        case .english: return "Ảnh tiếng Anh"
+        case .custom: return "Ảnh riêng"
+        }
+    }
+}
+
+/// Where each language image is used. One image per language is shared everywhere unless split.
+struct IconPreferences: Codable, Equatable {
+    var separateNotification = false
+    var appIcon: AppIconChoice = .standard
+    var menuVietnamese = "VI"
+    var menuEnglish = "EN"
+}
+
+extension IconPreferences {
+    init(from decoder: Decoder) throws {
+        let saved = try decoder.container(keyedBy: CodingKeys.self)
+        let base = IconPreferences()
+        separateNotification = (try? saved.decodeIfPresent(Bool.self, forKey: .separateNotification)) ?? base.separateNotification
+        appIcon = (try? saved.decodeIfPresent(AppIconChoice.self, forKey: .appIcon)) ?? base.appIcon
+        menuVietnamese = (try? saved.decodeIfPresent(String.self, forKey: .menuVietnamese)) ?? base.menuVietnamese
+        menuEnglish = (try? saved.decodeIfPresent(String.self, forKey: .menuEnglish)) ?? base.menuEnglish
+    }
+}
+
+enum HUDFont: String, Codable, CaseIterable {
+    case standard, rounded, serif, monospaced
+
+    var title: String {
+        switch self {
+        case .standard: return "Mặc định"
+        case .rounded: return "Tròn"
+        case .serif: return "Có chân"
+        case .monospaced: return "Đơn cách"
+        }
+    }
+
+    var design: Font.Design {
+        switch self {
+        case .standard: return .default
+        case .rounded: return .rounded
+        case .serif: return .serif
+        case .monospaced: return .monospaced
+        }
+    }
+}
+
+enum HUDWeight: String, Codable, CaseIterable {
+    case regular, medium, semibold, bold, heavy
+
+    var title: String {
+        switch self {
+        case .regular: return "Thường"
+        case .medium: return "Vừa"
+        case .semibold: return "Đậm vừa"
+        case .bold: return "Đậm"
+        case .heavy: return "Rất đậm"
+        }
+    }
+
+    var weight: Font.Weight {
+        switch self {
+        case .regular: return .regular
+        case .medium: return .medium
+        case .semibold: return .semibold
+        case .bold: return .bold
+        case .heavy: return .heavy
+        }
+    }
+}
+
+enum HUDTextColor: String, Codable, CaseIterable {
+    case automatic, white, black, custom
+
+    var title: String {
+        switch self {
+        case .automatic: return "Tự động"
+        case .white: return "Trắng"
+        case .black: return "Đen"
+        case .custom: return "Tùy chỉnh"
+        }
+    }
+}
+
+struct HUDTypography: Codable, Equatable {
+    var font: HUDFont = .standard
+    var weight: HUDWeight = .semibold
+    var textColor: HUDTextColor = .automatic
+    var customText = RGB(0xFFFFFF)
+    var opacity = 1.0
+    var shadow = true
+}
+
+extension HUDTypography {
+    init(from decoder: Decoder) throws {
+        let saved = try decoder.container(keyedBy: CodingKeys.self)
+        let base = HUDTypography()
+        font = (try? saved.decodeIfPresent(HUDFont.self, forKey: .font)) ?? base.font
+        weight = (try? saved.decodeIfPresent(HUDWeight.self, forKey: .weight)) ?? base.weight
+        textColor = (try? saved.decodeIfPresent(HUDTextColor.self, forKey: .textColor)) ?? base.textColor
+        customText = ((try? saved.decodeIfPresent(RGB.self, forKey: .customText)) ?? base.customText).clamped
+        opacity = min(max((try? saved.decodeIfPresent(Double.self, forKey: .opacity)) ?? base.opacity, 0.4), 1)
+        shadow = (try? saved.decodeIfPresent(Bool.self, forKey: .shadow)) ?? base.shadow
     }
 }
 
@@ -161,6 +365,20 @@ struct SavedPalette: Codable, Identifiable {
     let palette: ThemePalette
 }
 
+struct HUDPresentation: Codable, Equatable {
+    var content: HUDContent = .both
+    var screen: HUDScreen = .pointer
+    var edgeMargin = 40.0
+    var iconScale = 1.0
+    var cornerScale = 1.0
+
+    mutating func normalize() {
+        edgeMargin = min(max(edgeMargin, 0), 120)
+        iconScale = min(max(iconScale, 0.7), 1.3)
+        cornerScale = min(max(cornerScale, 0), 1.5)
+    }
+}
+
 struct HUDOptions: Codable, Equatable {
     var enabled = true
     var style: HUDStyle = .capsule
@@ -168,6 +386,40 @@ struct HUDOptions: Codable, Equatable {
     var scale = 1.0
     var duration = 0.9
     var fade = true
+    private var custom: HUDPresentation?
+    private var type: HUDTypography?
+    private var fx: HUDEffect?
+
+    var effect: HUDEffect {
+        get { fx ?? HUDEffect() }
+        set { fx = newValue == HUDEffect() ? nil : newValue }
+    }
+
+    var typography: HUDTypography {
+        get { type ?? HUDTypography() }
+        set { type = newValue == HUDTypography() ? nil : newValue }
+    }
+
+    var presentation: HUDPresentation {
+        get { custom ?? HUDPresentation() }
+        set { custom = newValue == HUDPresentation() ? nil : newValue }
+    }
+
+    var badgeSize: CGSize {
+        guard presentation.content == .icon else { return style.size }
+        return CGSize(width: style.size.height, height: style.size.height)
+    }
+
+    mutating func normalize() {
+        scale = min(max(scale, 0.65), 1.75)
+        duration = min(max(duration, 0.4), 3)
+        var options = presentation
+        options.normalize()
+        presentation = options
+        var entrance = effect
+        entrance.normalize()
+        effect = entrance
+    }
 }
 
 struct AppearanceSettings: Codable, Equatable {
@@ -178,6 +430,34 @@ struct AppearanceSettings: Codable, Equatable {
     var menuMark: MenuMark = .image
     var vietnameseLabel = ""
     var englishLabel = ""
+    private var customDensity: DashboardDensity?
+    private var iconOptions: IconPreferences?
+
+    var icons: IconPreferences {
+        get { iconOptions ?? IconPreferences() }
+        set { iconOptions = newValue == IconPreferences() ? nil : newValue }
+    }
+
+    func menuText(_ mode: Mode) -> String {
+        let custom = (mode == .english ? icons.menuEnglish : icons.menuVietnamese)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return custom.isEmpty ? (mode == .english ? "EN" : "VI") : String(custom.prefix(6))
+    }
+
+    func menuTitle(_ mode: Mode) -> String {
+        switch menuMark {
+        case .letter: return mode.glyph
+        case .language, .imageAndText: return menuText(mode)
+        case .image: return mode.glyph
+        }
+    }
+
+    var usesMenuImage: Bool { menuMark == .image || menuMark == .imageAndText }
+
+    var density: DashboardDensity {
+        get { customDensity ?? .standard }
+        set { customDensity = newValue == .standard ? nil : newValue }
+    }
 
     func background(_ mode: Mode) -> RGB { mode == .english ? palette.english : palette.vietnamese }
 
@@ -191,8 +471,7 @@ struct AppearanceSettings: Codable, Equatable {
         if let data = defaults.data(forKey: AppearanceStore.key),
            var saved = try? JSONDecoder().decode(Self.self, from: data) {
             saved.palette = saved.palette.clamped
-            saved.hud.scale = min(max(saved.hud.scale, 0.75), 1.5)
-            saved.hud.duration = min(max(saved.hud.duration, 0.4), 3)
+            saved.hud.normalize()
             return saved
         }
         var migrated = Self()
@@ -220,7 +499,8 @@ final class AppearanceStore: ObservableObject {
             onChange?()
         }
     }
-    @Published private(set) var icons: [Mode: Data]
+    @Published private var iconAssets: [String: Data]
+    private(set) var iconRevision = 0
     @Published private(set) var savedPalettes: [SavedPalette] {
         didSet {
             if let data = try? JSONEncoder().encode(savedPalettes) { defaults.set(data, forKey: Self.palettesKey) }
@@ -233,8 +513,10 @@ final class AppearanceStore: ObservableObject {
         self.savedPalettes = defaults.data(forKey: Self.palettesKey).flatMap {
             try? JSONDecoder().decode([SavedPalette].self, from: $0)
         } ?? []
-        self.icons = Dictionary(uniqueKeysWithValues: Mode.allCases.compactMap { mode in
-            defaults.data(forKey: mode.iconKey).map { (mode, $0) }
+        let keys = IconDestination.allCases.flatMap { destination in Mode.allCases.map { destination.key($0) } } +
+            [Self.appIconKey, Self.effectAnimationKey, Self.effectSoundKey]
+        self.iconAssets = Dictionary(uniqueKeysWithValues: keys.compactMap { key in
+            defaults.data(forKey: key).map { (key, $0) }
         })
     }
 
@@ -248,20 +530,111 @@ final class AppearanceStore: ObservableObject {
         savedPalettes.removeAll { $0.id == id }
     }
 
-    private var decoded: [Mode: NSImage] = [:]
+    private var decoded: [String: NSImage] = [:]
 
-    func icon(_ mode: Mode) -> NSImage? {
-        if let cached = decoded[mode] { return cached.copy() as? NSImage }
-        guard let image = icons[mode].flatMap(NSImage.init(data:)) else { return nil }
-        decoded[mode] = image
+    private static let appIconKey = "app.icon"
+
+    func hasIcon(_ mode: Mode, for destination: IconDestination) -> Bool {
+        iconAssets[destination.key(mode)] != nil
+    }
+
+    /// The shared image is used everywhere. The notification override only counts when the user split them.
+    private func resolvedKey(_ mode: Mode, for destination: IconDestination) -> String? {
+        let shared = IconDestination.menu.key(mode)
+        let notification = IconDestination.notification.key(mode)
+        if destination == .notification, settings.icons.separateNotification, iconAssets[notification] != nil {
+            return notification
+        }
+        // An image picked under the old "notification" tab still counts as the language image.
+        if iconAssets[shared] != nil { return shared }
+        return iconAssets[notification] != nil ? notification : nil
+    }
+
+    private func image(forKey key: String?) -> NSImage? {
+        guard let key else { return nil }
+        if let cached = decoded[key] { return cached.copy() as? NSImage }
+        guard let image = iconAssets[key].flatMap(NSImage.init(data:)) else { return nil }
+        decoded[key] = image
         return image.copy() as? NSImage
     }
 
-    func setIcon(_ data: Data?, for mode: Mode) {
-        defaults.set(data, forKey: mode.iconKey)
-        decoded[mode] = nil
-        icons[mode] = data
+    func icon(_ mode: Mode, for destination: IconDestination = .menu) -> NSImage? {
+        image(forKey: resolvedKey(mode, for: destination))
+    }
+
+    func hasAnyIcon(_ mode: Mode) -> Bool { resolvedKey(mode, for: .menu) != nil }
+
+    func setIcon(_ data: Data?, for mode: Mode, destination: IconDestination = .menu) {
+        var keys = [destination.key(mode)]
+        // Removing the shared image must not let an old notification image take its place.
+        if data == nil, destination == .menu, !settings.icons.separateNotification {
+            keys.append(IconDestination.notification.key(mode))
+        }
+        store(data, keys: keys)
+    }
+
+    var customAppIcon: NSImage? { image(forKey: iconAssets[Self.appIconKey] == nil ? nil : Self.appIconKey) }
+
+    func setAppIcon(_ data: Data?) { store(data, keys: [Self.appIconKey]) }
+
+    private static let effectAnimationKey = "hud.effect.animation"
+    private static let effectSoundKey = "hud.effect.sound"
+
+    /// A GIF the user chose to play behind the notification.
+    var effectAnimation: Data? { iconAssets[Self.effectAnimationKey] }
+    var effectSound: Data? { iconAssets[Self.effectSoundKey] }
+    func setEffectAnimation(_ data: Data?) { store(data, keys: [Self.effectAnimationKey]) }
+    func setEffectSound(_ data: Data?) { store(data, keys: [Self.effectSoundKey]) }
+
+    /// The notification plays the user's GIF behind it.
+    var hasEffect: Bool { effectAnimation != nil }
+
+    func stage(_ mode: Mode, scale: CGFloat, start: Date, motion: Bool) -> HUDStage {
+        let size = settings.hud.badgeSize
+        return HUDStage(badge: badge(mode, scale: scale), animation: motion ? effectAnimation : nil, start: start,
+                        scale: scale, badgeSize: CGSize(width: size.width * scale, height: size.height * scale),
+                        shadow: settings.hud.typography.shadow)
+    }
+
+    private func store(_ data: Data?, keys: [String]) {
+        guard keys.contains(where: { iconAssets[$0] != data }) else { return }
+        for key in keys {
+            defaults.set(data, forKey: key)
+            decoded[key] = nil
+            iconAssets[key] = data
+        }
+        iconRevision &+= 1
         onChange?()
+    }
+
+    /// The image SKey shows as its own icon, or nil for the bundled icon.
+    var appIconImage: NSImage? {
+        switch settings.icons.appIcon {
+        case .standard: return nil
+        case .vietnamese: return icon(.vietnamese)
+        case .english: return icon(.english)
+        case .custom: return customAppIcon
+        }
+    }
+
+    /// Changes whenever the chosen app icon would look different.
+    var appIconSignature: String {
+        let key: String?
+        switch settings.icons.appIcon {
+        case .standard: key = nil
+        case .vietnamese: key = resolvedKey(.vietnamese, for: .menu)
+        case .english: key = resolvedKey(.english, for: .menu)
+        case .custom: key = iconAssets[Self.appIconKey] == nil ? nil : Self.appIconKey
+        }
+        guard let key, let data = iconAssets[key] else { return "standard" }
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in data { hash = (hash ^ UInt64(byte)) &* 0x100000001b3 }
+        return key + ":" + String(hash, radix: 16)
+    }
+
+    func badge(_ mode: Mode, scale: CGFloat) -> HUDBadge {
+        HUDBadge(settings: settings, mode: mode, icon: icon(mode, for: .notification),
+                 iconRevision: iconRevision, scale: scale)
     }
 }
 
@@ -269,13 +642,19 @@ struct HUDBadge: View {
     let settings: AppearanceSettings
     let mode: Mode
     let icon: NSImage?
+    let iconRevision: Int
     var scale: CGFloat = 1
 
     var body: some View {
         let shape = settings.hud.style
         let color = settings.background(mode)
         Group {
-            if shape == .tile {
+            if settings.hud.presentation.content == .icon {
+                mark(size: shape.size.height * 0.56)
+            } else if settings.hud.presentation.content == .label {
+                caption(size: shape == .tile ? 12 : 14)
+                    .padding(.horizontal, 6 * scale)
+            } else if shape == .tile {
                 VStack(spacing: 3 * scale) {
                     mark(size: 30)
                     caption(size: 10)
@@ -291,11 +670,22 @@ struct HUDBadge: View {
                 .padding(.horizontal, 12 * scale)
             }
         }
-        .frame(width: shape.size.width * scale, height: shape.size.height * scale)
-        .foregroundColor(color.foreground)
-        .background(color.color, in: RoundedRectangle(cornerRadius: radius * scale, style: .continuous))
+        .frame(width: settings.hud.badgeSize.width * scale, height: settings.hud.badgeSize.height * scale)
+        .foregroundColor(textColor)
+        .background(color.color.opacity(settings.hud.typography.opacity),
+                    in: RoundedRectangle(cornerRadius: radius * scale * settings.hud.presentation.cornerScale, style: .continuous))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(settings.label(mode))
+    }
+
+    private var textColor: Color {
+        let typography = settings.hud.typography
+        switch typography.textColor {
+        case .automatic: return settings.background(mode).foreground
+        case .white: return .white
+        case .black: return .black
+        case .custom: return typography.customText.color
+        }
     }
 
     private var radius: CGFloat {
@@ -307,19 +697,25 @@ struct HUDBadge: View {
     }
 
     private func mark(size: CGFloat) -> some View {
-        Group {
+        let markScale = scale * settings.hud.presentation.iconScale
+        return Group {
             if settings.showHUDIcon, let icon {
-                Image(nsImage: icon).resizable().scaledToFit().padding(3 * scale)
+                Image(nsImage: icon).resizable().scaledToFit()
+                    .id("\(mode.rawValue)-\(iconRevision)")
+                    .padding(3 * markScale)
             } else {
-                Text(mode.glyph).font(.system(size: size * 0.58 * scale, weight: .bold, design: .rounded))
+                Text(mode.glyph).font(.system(size: size * 0.58 * markScale, weight: .bold,
+                                              design: settings.hud.typography.font == .standard ? .rounded
+                                                  : settings.hud.typography.font.design))
             }
         }
-        .frame(width: size * scale, height: size * scale)
+        .frame(width: size * markScale, height: size * markScale)
     }
 
     private func caption(size: CGFloat) -> some View {
         Text(settings.label(mode))
-            .font(.system(size: size * scale, weight: .semibold))
+            .font(.system(size: size * scale, weight: settings.hud.typography.weight.weight,
+                          design: settings.hud.typography.font.design))
             .lineLimit(1)
             .minimumScaleFactor(0.7)
     }
@@ -330,7 +726,9 @@ final class HUD {
                                 backing: .buffered, defer: false)
     private var dismissal: Timer?
     private var generation = 0
-    private var badge: NSHostingView<HUDBadge>?
+    private var badge: NSHostingView<HUDStage>?
+    private var visibleMode: Mode?
+    private var shownAt = Date()
 
     init() {
         panel.isOpaque = false
@@ -345,28 +743,54 @@ final class HUD {
     func hide() {
         generation += 1
         dismissal?.invalidate()
+        visibleMode = nil
+        // Stop the GIF while nothing is on screen.
+        if let badge { badge.rootView = badge.rootView.stopped() }
         panel.orderOut(nil)
+    }
+
+    private var motionAllowed: Bool { !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
+
+    func refresh(using appearance: AppearanceStore) {
+        guard let mode = visibleMode else { return }
+        if !appearance.settings.hud.enabled || !render(mode, using: appearance) { hide() }
+    }
+
+    private func render(_ mode: Mode, using appearance: AppearanceStore) -> Bool {
+        let settings = appearance.settings
+        let mouse = NSEvent.mouseLocation
+        let screens = NSScreen.screens
+        let pointerScreen = screens.first { $0.frame.contains(mouse) }
+        guard let screen = (settings.hud.presentation.screen == .pointer ? pointerScreen : screens.first)
+                           ?? screens.first else { return false }
+        let scale = CGFloat(settings.hud.scale)
+        let size = settings.hud.badgeSize
+        let badgeSize = CGSize(width: size.width * scale, height: size.height * scale)
+        let position = settings.hud.position.origin(size: badgeSize, in: screen.visibleFrame,
+                                                    margin: settings.hud.presentation.edgeMargin)
+        let motion = appearance.hasEffect && motionAllowed
+        // The GIF spills around the badge, so the panel grows while the badge keeps its place.
+        let padding = motion ? HUDStage.padding * scale : 0
+        let content = appearance.stage(mode, scale: scale, start: shownAt, motion: motion)
+        if let badge {
+            badge.rootView = content
+        } else {
+            let view = NSHostingView(rootView: content)
+            if #available(macOS 13, *) { view.sizingOptions = [] }
+            badge = view
+            panel.contentView = view
+        }
+        panel.hasShadow = settings.hud.typography.shadow && !motion
+        panel.setFrame(CGRect(origin: position, size: badgeSize).insetBy(dx: -padding, dy: -padding), display: true)
+        return true
     }
 
     func show(_ mode: Mode, using appearance: AppearanceStore) {
         let settings = appearance.settings
         guard settings.hud.enabled else { hide(); return }
-        let mouse = NSEvent.mouseLocation
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main else { return }
-
-        let scale = CGFloat(settings.hud.scale)
-        let size = settings.hud.style.size
-        let panelSize = CGSize(width: size.width * scale, height: size.height * scale)
-        let position = settings.hud.position.origin(size: panelSize, in: screen.visibleFrame, margin: 40)
-        let content = HUDBadge(settings: settings, mode: mode, icon: appearance.icon(mode), scale: scale)
-        if let badge {
-            badge.rootView = content
-        } else {
-            let view = NSHostingView(rootView: content)
-            badge = view
-            panel.contentView = view
-        }
-        panel.setFrame(CGRect(origin: position, size: panelSize), display: true)
+        shownAt = Date()
+        guard render(mode, using: appearance) else { hide(); return }
+        visibleMode = mode
         dismissal?.invalidate()
         generation += 1
         let current = generation
@@ -378,7 +802,10 @@ final class HUD {
         panel.alphaValue = 1
         panel.orderFrontRegardless()
 
-        let fade = settings.hud.fade && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if settings.hud.effect.sound != .none {
+            EffectSoundPlayer.shared.play(settings.hud.effect, custom: appearance.effectSound)
+        }
+        let fade = settings.hud.fade && motionAllowed
         dismissal = Timer.scheduledTimer(withTimeInterval: settings.hud.duration, repeats: false) { [weak self] _ in
             guard let self, self.generation == current else { return }
             guard fade else { self.hide(); return }

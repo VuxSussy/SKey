@@ -3,39 +3,53 @@ import AppKit
 import ApplicationServices
 import Carbon
 import CoreGraphics
+import os
 
-/// Command+Shift pressed together, with no other key, toggles the language the moment either key is released.
-/// Holding one of them and tapping the other again toggles again, so fast repeated switching never gets lost.
+let tapLog = Logger(subsystem: "com.sussydev.skey", category: "keyboard")
+
+/// A modifier chord (Command+Shift by default) toggles the language the moment one of its keys is released.
+/// Holding one key and tapping another again toggles again, so fast repeated switching never gets lost.
 struct ModifierChord {
-    private static let chord: CGEventFlags = [.maskCommand, .maskShift]
     private var armed = false
     private var cancelled = false
+    /// The keyboard's key-down count when the chord was armed. A key taken by a global shortcut
+    /// (Command+Shift+4, Raycast) never reaches SKey's tap, but it still moves this count.
+    private var keyDownsWhenArmed: UInt32?
 
-    mutating func update(_ type: CGEventType, flags: CGEventFlags) -> Bool {
-        let modifiers = flags.intersection([.maskCommand, .maskShift, .maskControl, .maskAlternate, .maskSecondaryFn])
-        if type == .keyDown {
-            // Command+Shift+4 and other shortcuts are not a language switch.
+    /// type is flagsChanged, or a key-down or mouse click made while modifiers may be held.
+    mutating func update(_ type: CGEventType, flags: CGEventFlags,
+                         target: CGEventFlags = ToggleShortcut.commandShift.flags, keyDowns: UInt32? = nil) -> Bool {
+        let modifiers = ToggleShortcut.modifiers(of: flags)
+        if type != .flagsChanged {
+            // Command+Shift+4, Command+Shift+click and other shortcuts are not a language switch.
             if !modifiers.isEmpty { cancelled = true; armed = false }
             return false
         }
         if modifiers.isEmpty {
-            let toggle = armed && !cancelled
+            let toggle = fires(keyDowns)
             self = ModifierChord()
             return toggle
         }
-        if !modifiers.intersection([.maskControl, .maskAlternate, .maskSecondaryFn]).isEmpty {
+        if !modifiers.subtracting(target).isEmpty {
+            // A modifier outside the chord: this is some other shortcut.
             cancelled = true
             armed = false
             return false
         }
-        if modifiers == Self.chord {
-            if !cancelled { armed = true }
+        if modifiers == target {
+            if !cancelled { armed = true; keyDownsWhenArmed = keyDowns }
             return false
         }
-        // One of the two keys was released while the other is still held.
-        let toggle = armed && !cancelled
+        // One key of the chord was released while another is still held.
+        let toggle = fires(keyDowns)
         armed = false
         return toggle
+    }
+
+    private func fires(_ keyDowns: UInt32?) -> Bool {
+        guard armed, !cancelled else { return false }
+        guard let keyDowns, let keyDownsWhenArmed else { return true }
+        return keyDowns == keyDownsWhenArmed
     }
 }
 
@@ -68,9 +82,139 @@ private final class TapThread: Thread {
     }
 }
 
+/// A selected browser suggestion is outside the syllable tracked by SKey.
+enum BrowserCompletion {
+    case none
+    case selectedSuffix
+    case unrelatedSelection
+
+    static func assess(_ selection: CFRange, in value: String, after previous: String) -> Self {
+        guard selection.length != 0 else { return .none }
+        let field = value as NSString
+        let wordLength = previous.utf16.count
+        guard wordLength > 0, selection.location >= wordLength, selection.location <= field.length,
+              selection.length == field.length - selection.location else { return .unrelatedSelection }
+        let prefix = NSRange(location: selection.location - wordLength, length: wordLength)
+        return field.substring(with: prefix) == previous ? .selectedSuffix : .unrelatedSelection
+    }
+
+    static func focusedField(in app: AXUIElement, after previous: String) -> Self {
+        guard let field = FocusedTextField.read(in: app) else { return .none }
+        if field.secure { return .unrelatedSelection }
+        guard field.role == kAXTextFieldRole || field.role == kAXComboBoxRole,
+              let selection = field.selection, selection.length != 0 else { return .none }
+        guard let value = field.value else { return .unrelatedSelection }
+        return assess(selection, in: value, after: previous)
+    }
+}
+
+private struct FocusedTextField {
+    let role: String
+    let secure: Bool
+    let selection: CFRange?
+    let value: String?
+
+    static func read(in app: AXUIElement) -> Self? {
+        var focused: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
+        let field = focused as! AXUIElement
+        AXUIElementSetMessagingTimeout(field, 0.006)
+        let attributes = [kAXRoleAttribute, kAXSubroleAttribute, kAXSelectedTextRangeAttribute, kAXValueAttribute]
+        var result: CFArray?
+        guard AXUIElementCopyMultipleAttributeValues(field, attributes as CFArray, [], &result) == .success,
+              let values = result as? [Any], values.count == attributes.count,
+              let role = values[0] as? String else { return nil }
+        var selection = CFRange()
+        let encoded = values[2] as CFTypeRef
+        let hasRange = CFGetTypeID(encoded) == AXValueGetTypeID() &&
+                       AXValueGetValue(encoded as! AXValue, .cfRange, &selection)
+        return Self(role: role, secure: values[1] as? String == kAXSecureTextFieldSubrole,
+                    selection: hasRange ? selection : nil, value: values[3] as? String)
+    }
+
+    func relation(to word: String) -> RewriteCaret {
+        if secure { return .mismatch }
+        guard role == kAXTextFieldRole || role == kAXTextAreaRole,
+              let selection, let value else { return .unknown }
+        return RewriteCaret.assess(selection, in: value, after: word)
+    }
+}
+
+enum RewriteCaret {
+    case unknown, matches, mismatch
+
+    static func assess(_ caret: CFRange, in value: String, after word: String) -> Self {
+        let field = value as NSString
+        let length = word.utf16.count
+        guard length > 0 else { return .unknown }
+        guard caret.length == 0, caret.location >= length, caret.location <= field.length else { return .mismatch }
+        let before = field.substring(with: NSRange(location: caret.location - length, length: length))
+        return before == word ? .matches : .mismatch
+    }
+}
+
+/// A bounded selection rewrite keeps the unchanged portion of a syllable at the caret.
+struct SelectedTextEdit: Equatable {
+    let text: String
+    let selection: Int
+    let trailing: Int
+    let singleLetterAccent: Bool
+
+    init?(delete: Int, insert: String, previous: String) {
+        guard delete > 0, delete <= previous.count else { return nil }
+        let oldSuffix = previous.suffix(delete)
+        let commonTail = zip(oldSuffix.reversed(), insert.reversed()).prefix { $0.0 == $0.1 }.count
+        let changed = oldSuffix.count - commonTail
+        let replacement = insert.dropLast(commonTail)
+        guard commonTail <= 3, (1...8).contains(changed),
+              !replacement.isEmpty, replacement.count <= 8 else { return nil }
+        text = String(replacement)
+        selection = changed
+        trailing = commonTail
+        singleLetterAccent = changed == 1 && replacement.count == 1 &&
+            oldSuffix.first.map(Self.baseScalar) == replacement.first.map(Self.baseScalar)
+    }
+
+    private static func baseScalar(_ character: Character) -> Unicode.Scalar? {
+        String(character).decomposedStringWithCanonicalMapping.unicodeScalars.first
+    }
+}
+
+/// Keys whose physical key-down reached the app while their key-up has not arrived yet.
+/// Typing fast, the letter before a tone key is often still held ("n" in "hieenj" when "j" goes down).
+/// The app then drops a second key-down for that key, so a rewrite that types the letter again
+/// releases it for the app first, and the late physical key-up is not sent a second time.
+struct HeldKeys: Equatable {
+    private(set) var down: Set<Int64> = []
+    private var released: Set<Int64> = []
+
+    /// A physical key-down, passed to the app or swallowed. A new press replaces an early release.
+    mutating func pressed(_ code: Int64, passed: Bool) {
+        released.remove(code)
+        if passed { down.insert(code) }
+    }
+
+    /// A physical key-up. false: SKey already released this key for the app.
+    mutating func lifted(_ code: Int64) -> Bool {
+        down.remove(code)
+        return released.remove(code) == nil
+    }
+
+    mutating func releasedEarly(_ codes: Set<Int64>) {
+        down.subtract(codes)
+        released.formUnion(codes)
+    }
+
+    mutating func reset() {
+        down.removeAll()
+        released.removeAll()
+    }
+}
+
 /// Always lets unrelated events pass. The only text retained is the current Telex syllable in memory.
 final class KeyboardInput {
-    private static let generated: Int64 = 0x534b45593035
+    static let generated: Int64 = 0x534b45593035
     private static let browserIDs: Set<String> = [
         "app.zen-browser.zen", "org.mozilla.firefox", "org.mozilla.firefoxdeveloperedition", "org.mozilla.nightly",
         "com.apple.Safari", "com.apple.SafariTechnologyPreview", "com.google.Chrome", "com.google.Chrome.canary",
@@ -83,23 +227,49 @@ final class KeyboardInput {
         "io.alacritty", "org.alacritty", "net.kovidgoyal.kitty", "dev.warp.Warp-Stable", "co.zeit.hyper",
         "com.microsoft.VSCode", "com.todesktop.230313mzl4w4u92", "dev.zed.Zed", "com.jetbrains.intellij"
     ]
-    /// Typed over a selected autocompletion, then erased, so browser suggestions never swallow a backspace.
+    /// Chat and note apps built on web editors drop letters when edits arrive in one burst.
+    private static let steadyIDs: Set<String> = [
+        "com.hnc.Discord", "com.tinyspeck.slackmacgap", "com.facebook.archon", "com.facebook.archon.developerID",
+        "com.vng.zalo", "notion.id", "md.obsidian", "com.microsoft.teams2", "com.anthropic.claudefordesktop",
+        "com.openai.codex", "com.figma.Desktop", "com.linear"
+    ]
+    /// Typed over a selected browser suggestion and then erased, so the suggestion never swallows a Backspace.
     static let completionBreaker = "\u{202F}"
+    // Gecko's address bar uses a selection for inline completion. Keep the AX read off other browsers.
+    private static let geckoIDs: Set<String> = [
+        "app.zen-browser.zen", "org.mozilla.firefox", "org.mozilla.firefoxdeveloperedition", "org.mozilla.nightly"
+    ]
 
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
     private var composer = TelexComposer()
     private var chord = ModifierChord()
     private var suppressedKeys: Set<Int64> = []
+    private var held = HeldKeys()
     private var frontIsBrowser = false
+    private var frontDisabled = false
+    private var frontApp: NSRunningApplication?
+    private var history = WordHistory()
+    private var shortcut = ToggleShortcut.commandShift
+    private var shortcutPaused = false
+    private var restoreAfterSpace = true
+    private var rules: [String: AppRule] = [:]
+    private var lastFailure = ""
+    private var requestedPost = false
+    private var completionApp: AXUIElement?
     private var frontIsTerminal = false
+    private var frontIsCodex = false
+    private var editorApp: AXUIElement?
     private let lock = NSLock()
     private let tapThread = TapThread()
     private var frontObserver: NSObjectProtocol?
     private var inputObserver: NSObjectProtocol?
     private var hasLayout = false
     private var receivesKeyboard = false
-    private let events = CGEventSource(stateID: .privateState)
+    private let events = KeyboardInput.makeEventSource()
+    private var diagnoseUntil: UInt64 = 0
+    private var lastDiagnosed: UInt64 = 0
+    private var diagnosticOutcome: String?
 
     /// Called on the main thread after the shortcut. nil: Vietnamese needs an ABC-style keyboard layout first.
     var onToggle: ((Mode?) -> Void)?
@@ -109,7 +279,7 @@ final class KeyboardInput {
         get { locked { currentMode } }
         set {
             locked {
-                if currentMode != newValue { composer.reset() }
+                if currentMode != newValue { resetWord() }
                 currentMode = newValue
             }
         }
@@ -122,6 +292,62 @@ final class KeyboardInput {
         return body()
     }
 
+    /// Applies typing preferences. Called on the main thread whenever they change.
+    func configure(_ preferences: InputPreferences) {
+        locked {
+            composer.options = preferences.composer
+            shortcut = preferences.shortcut
+            restoreAfterSpace = preferences.restoreAfterSpace
+            rules = Dictionary(preferences.rules.map { ($0.bundleID, $0) }, uniquingKeysWith: { first, _ in first })
+            updateForeground(frontApp)
+            resetWord()
+        }
+    }
+
+    var shortcutSuspended: Bool {
+        get { locked { shortcutPaused } }
+        set { locked { shortcutPaused = newValue; chord = ModifierChord() } }
+    }
+
+    private func resetWord() {
+        composer.reset()
+        history.clear()
+    }
+
+    /// Logs the timing of every key for a while, so a lost key can be traced. Never logs which key it was.
+    func startDiagnostics(seconds: Double) {
+        locked {
+            diagnoseUntil = DispatchTime.now().uptimeNanoseconds + UInt64(seconds * 1_000_000_000)
+            lastDiagnosed = 0
+        }
+        tapLog.notice("diagnostics started for \(Int(seconds), privacy: .public) s")
+    }
+
+    private func diagnose(_ type: CGEventType, event: CGEvent, passes: Bool, at time: UInt64, took: UInt64) {
+        guard type == .keyDown || type == .keyUp || type == .flagsChanged else { return }
+        let kind: String
+        switch Int(event.getIntegerValueField(.keyboardEventKeycode)) {
+        case _ where type == .flagsChanged: kind = "modifier"
+        case kVK_Delete: kind = "backspace"
+        case kVK_Space: kind = "space"
+        case kVK_Return: kind = "return"
+        default: kind = character(in: event)?.isLetter == true ? "letter" : "other"
+        }
+        let gap = lastDiagnosed == 0 ? 0 : (time - lastDiagnosed) / 100_000
+        lastDiagnosed = time
+        let pid = event.getIntegerValueField(.eventSourceUnixProcessID)
+        let origin = event.getIntegerValueField(.eventSourceUserData) == Self.generated ? "skey" : pid == 0 ? "hw" : "pid\(pid)"
+        let flags = event.flags
+        let mods = [(CGEventFlags.maskCommand, "cmd"), (.maskShift, "shift"), (.maskControl, "ctrl"),
+                    (.maskAlternate, "opt"), (.maskSecondaryFn, "fn"), (.maskAlphaShift, "caps")]
+            .filter { flags.contains($0.0) }.map(\.1).joined(separator: "+")
+        let name = type == .keyDown ? "down" : type == .keyUp ? "up" : "flags"
+        let line = "tap \(name) \(kind) +\(gap / 10).\(gap % 10)ms took=\(took / 1000)us src=\(origin) mods=\(mods.isEmpty ? "-" : mods) " +
+            "rep=\(event.getIntegerValueField(.keyboardEventAutorepeat)) mode=\(currentMode == .vietnamese ? "vi" : "en") " +
+            "app=\(frontApp?.bundleIdentifier ?? "?") \(passes ? "pass" : "swallow") \(diagnosticOutcome ?? "")"
+        tapLog.notice("\(line, privacy: .public)")
+    }
+
     var isReady: Bool {
         guard let tap = locked({ tap }) else { return false }
         return receivesKeyboard && CFMachPortIsValid(tap) && CGEvent.tapIsEnabled(tap: tap) && AXIsProcessTrusted()
@@ -132,17 +358,15 @@ final class KeyboardInput {
     func start() {
         if frontObserver == nil {
             let front = NSWorkspace.shared.frontmostApplication
-            frontIsBrowser = Self.isBrowser(front)
-            frontIsTerminal = Self.isTerminal(front)
+            updateForeground(front)
             frontObserver = NSWorkspace.shared.notificationCenter.addObserver(
                 forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
             ) { [weak self] note in
                 guard let self else { return }
                 let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
                 self.locked {
-                    self.frontIsBrowser = Self.isBrowser(app)
-                    self.frontIsTerminal = Self.isTerminal(app)
-                    self.composer.reset()
+                    self.updateForeground(app)
+                    self.resetWord()
                     self.chord = ModifierChord()
                 }
             }
@@ -155,20 +379,44 @@ final class KeyboardInput {
         refreshTap()
     }
 
-    private static func isTerminal(_ app: NSRunningApplication?) -> Bool {
-        guard let id = app?.bundleIdentifier else { return false }
-        return terminalIDs.contains(id)
-    }
-
-    private static func isBrowser(_ app: NSRunningApplication?) -> Bool {
-        guard let id = app?.bundleIdentifier else { return false }
-        return browserIDs.contains(id)
+    private func updateForeground(_ app: NSRunningApplication?) {
+        frontApp = app
+        let id = app?.bundleIdentifier ?? ""
+        let rule = rules[id]
+        let typing = rule?.typing ?? .automatic
+        let automatic = typing == .automatic
+        frontDisabled = rule?.language == .disabled
+        frontIsBrowser = typing == .browser || (automatic && Self.browserIDs.contains(id))
+        frontIsTerminal = typing == .steady ||
+            (automatic && (Self.terminalIDs.contains(id) || Self.steadyIDs.contains(id)))
+        frontIsCodex = automatic && id == "com.openai.codex"
+        completionApp = nil
+        editorApp = nil
+        // VS Code is left out on purpose: its terminal treats arrow keys as cursor moves, and querying it
+        // on every key makes Electron build its accessibility tree, which slows typing.
+        if automatic, let app, Self.geckoIDs.contains(id) || frontIsCodex {
+            let context = AXUIElementCreateApplication(app.processIdentifier)
+            AXUIElementSetMessagingTimeout(context, 0.006)
+            if Self.geckoIDs.contains(id) { completionApp = context } else { editorApp = context }
+        }
     }
 
     func refreshTap() {
         guard !isReady, let loop = tapThread.launch() else { return }
         removeTap(from: loop)
-        guard AXIsProcessTrusted(), CGPreflightPostEventAccess() else { return }
+        let trusted = AXIsProcessTrusted(), canPost = CGPreflightPostEventAccess()
+        if trusted && !canPost && !requestedPost {
+            // Accessibility is enough for the tap; also ask for event posting once, without blocking on it.
+            requestedPost = true
+            _ = CGRequestPostEventAccess()
+        }
+        guard trusted else {
+            let failure = "trusted=\(trusted) post=\(canPost)"
+            if failure != lastFailure { tapLog.notice("tap not created: \(failure, privacy: .public)") }
+            lastFailure = failure
+            return
+        }
+        lastFailure = ""
 
         let kinds: [CGEventType] = [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]
         let mask = kinds.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
@@ -179,7 +427,10 @@ final class KeyboardInput {
                 let keyboard = Unmanaged<KeyboardInput>.fromOpaque(context).takeUnretainedValue()
                 return keyboard.handle(proxy: proxy, type: type, event: event) ? Unmanaged.passUnretained(event) : nil
             }, userInfo: Unmanaged.passUnretained(self).toOpaque()),
-            let runLoopSource = CFMachPortCreateRunLoopSource(nil, port, 0) else { return }
+            let runLoopSource = CFMachPortCreateRunLoopSource(nil, port, 0) else {
+            tapLog.notice("tapCreate failed")
+            return
+        }
         locked {
             tap = port
             source = runLoopSource
@@ -188,6 +439,7 @@ final class KeyboardInput {
         CFRunLoopWakeUp(loop)
         CGEvent.tapEnable(tap: port, enable: true)
         receivesKeyboard = hasKeyboardEvents()
+        tapLog.notice("tap created, receives keyboard: \(self.receivesKeyboard, privacy: .public)")
         if !receivesKeyboard { removeTap(from: loop) }
     }
 
@@ -196,9 +448,10 @@ final class KeyboardInput {
             let old = (tap, source)
             tap = nil
             source = nil
-            composer.reset()
+            resetWord()
             chord = ModifierChord()
             suppressedKeys.removeAll()
+            held.reset()
             return old
         }
         receivesKeyboard = false
@@ -230,64 +483,141 @@ final class KeyboardInput {
         let changed = locked { () -> Bool in
             guard hasLayout != isLayout else { return false }
             hasLayout = isLayout
-            composer.reset()
+            resetWord()
             return true
         }
         if changed { onStateChange?() }
     }
 
+    private func toggleLanguage() {
+        // Switch here, before the next key arrives, instead of waiting for the main thread.
+        resetWord()
+        let next: Mode? = currentMode == .vietnamese ? .english : (hasLayout ? .vietnamese : nil)
+        if let next { currentMode = next }
+        DispatchQueue.main.async { [weak self] in self?.onToggle?(next) }
+    }
+
+    /// Returns false when the event is the language shortcut and must not reach the app.
+    private func handleShortcut(_ type: CGEventType, event: CGEvent, code: Int64) -> Bool {
+        guard !shortcutPaused else { return true }
+        guard let key = shortcut.keyCode else {
+            // Clicks count too: Command+Shift+click must not switch the language when the keys come up.
+            let keyDowns = type == .flagsChanged ?
+                CGEventSource.counterForEventType(.hidSystemState, eventType: .keyDown) : nil
+            if chord.update(type, flags: event.flags, target: shortcut.flags, keyDowns: keyDowns) { toggleLanguage() }
+            return true
+        }
+        guard type == .keyDown, code == Int64(key),
+              ToggleShortcut.modifiers(of: event.flags) == shortcut.flags else { return true }
+        if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 { toggleLanguage() }
+        suppressedKeys.insert(code)
+        return false
+    }
+
     private func handle(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent) -> Bool {
+        let started = DispatchTime.now().uptimeNanoseconds
         lock.lock()
         defer { lock.unlock() }
+        diagnosticOutcome = nil
+        let passes = process(proxy: proxy, type: type, event: event)
+        if type == .keyDown, event.getIntegerValueField(.eventSourceUserData) != Self.generated {
+            held.pressed(event.getIntegerValueField(.keyboardEventKeycode), passed: passes)
+        }
+        let finished = DispatchTime.now().uptimeNanoseconds
+        // Only timings are logged, never which key was typed.
+        let elapsed = (finished - started) / 1_000_000
+        if elapsed >= 40 { tapLog.notice("slow key handling: \(elapsed, privacy: .public) ms") }
+        if finished < diagnoseUntil { diagnose(type, event: event, passes: passes, at: started, took: finished - started) }
+        return passes
+    }
+
+    private func process(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            composer.reset()
+            tapLog.notice("tap disabled by \(type == .tapDisabledByTimeout ? "timeout" : "user input", privacy: .public), re-enabled")
+            resetWord()
             chord = ModifierChord()
             suppressedKeys.removeAll()
+            held.reset()
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             DispatchQueue.main.async { [weak self] in self?.onStateChange?() }
             return true
         }
         if event.getIntegerValueField(.eventSourceUserData) == Self.generated { return true }
         let code = event.getIntegerValueField(.keyboardEventKeycode)
-        if type == .keyUp { return suppressedKeys.remove(code) == nil }
-        if type == .flagsChanged || type == .keyDown {
-            if chord.update(type, flags: event.flags) {
-                // Switch here, before the next key arrives, instead of waiting for the main thread.
-                composer.reset()
-                let next: Mode? = currentMode == .vietnamese ? .english : (hasLayout ? .vietnamese : nil)
-                if let next { currentMode = next }
-                DispatchQueue.main.async { [weak self] in self?.onToggle?(next) }
-            }
+        if type == .keyUp {
+            let reachesApp = held.lifted(code)
+            return suppressedKeys.remove(code) == nil && reachesApp
         }
-        guard type == .keyDown, currentMode == .vietnamese, hasLayout, !IsSecureEventInputEnabled(),
+        guard handleShortcut(type, event: event, code: code) else { return false }
+        guard type == .keyDown, currentMode == .vietnamese, hasLayout, !frontDisabled, !IsSecureEventInputEnabled(),
               event.flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskSecondaryFn]).isEmpty else {
-            if type != .flagsChanged { composer.reset() }
+            if type != .flagsChanged { resetWord() }
             return true
         }
 
         if code == kVK_Delete {
-            composer.backspace()
+            if frontIsBrowser {
+                // In a browser Backspace can dismiss an inline suggestion without touching the word.
+                resetWord()
+            } else if !history.backspace(into: &composer) {
+                composer.backspace()
+            }
             return true
         }
         if event.getIntegerValueField(.keyboardEventAutorepeat) != 0 {
-            composer.reset()
+            resetWord()
             return true
         }
         guard let typed = character(in: event) else {
+            resetWord()
+            return true
+        }
+        if typed == " ", restoreAfterSpace, !frontIsBrowser {
+            // Keep the word so Backspace right after the space can bring it back for more accents.
+            history.space(after: composer)
             composer.reset()
             return true
         }
-        guard case let .rewrite(delete, insertion, _) = composer.push(typed) else { return true }
+        history.clear()
+        guard case let .rewrite(delete, insertion, previous) = composer.push(typed) else { return true }
 
+        let completion = delete > 0 ? completionApp.map { BrowserCompletion.focusedField(in: $0, after: previous) } : nil
+        if completion == .unrelatedSelection {
+            resetWord()
+            return true
+        }
+        let candidate = SelectedTextEdit(delete: delete, insert: insertion, previous: previous)
+        var selectionEdit: SelectedTextEdit?
+        if let candidate, let editorApp {
+            let caret = FocusedTextField.read(in: editorApp)?.relation(to: previous) ?? .unknown
+            if frontIsCodex && caret == .mismatch {
+                resetWord()
+                return true
+            }
+            if caret == .matches || (frontIsCodex && caret == .unknown && candidate.singleLetterAccent) {
+                selectionEdit = candidate
+            }
+        }
         guard let events, let ready = Self.replacementEvents(delete: delete, text: insertion,
-                                                              breakCompletion: frontIsBrowser && delete > 0,
+                                                              clearCompletion: completion == .selectedSuffix,
+                                                              breakCompletion: frontIsBrowser && completionApp == nil &&
+                                                                  delete > 0 && selectionEdit == nil,
+                                                              preserving: selectionEdit, releasing: held.down,
                                                               timestamp: event.timestamp, source: events) else {
-            composer.reset()
+            resetWord()
             return true
         }
         suppressedKeys.insert(code)
+        let releases = Set(ready.filter { $0.type == .keyDown }.map { $0.getIntegerValueField(.keyboardEventKeycode) })
+            .intersection(held.down)
+        held.releasedEarly(releases)
+        diagnosticOutcome = "rewrite del=\(delete) ins=\(insertion.count) events=\(ready.count)" +
+            (releases.isEmpty ? "" : " released=\(releases.count)") +
+            (selectionEdit != nil ? " select" : "") + (frontIsTerminal && selectionEdit == nil ? " paced" : "")
+        let keyDowns = ready.filter { $0.type == .keyDown }.count
+        let terminalDelay = useconds_t(min(4_000, 12_000 / max(1, keyDowns - 1)))
         for (index, output) in ready.enumerated() {
-            if frontIsTerminal && index > 0 && output.type == .keyDown { usleep(4_000) }
+            if frontIsTerminal && selectionEdit == nil && index > 0 && output.type == .keyDown { usleep(terminalDelay) }
             output.tapPostEvent(proxy)
         }
         return false
@@ -301,32 +631,91 @@ final class KeyboardInput {
         return Character(scalar)
     }
 
-    static func replacementEvents(delete: Int, text: String, breakCompletion: Bool = false,
-                                  timestamp: CGEventTimestamp, source: CGEventSource) -> [CGEvent]? {
+    static func makeEventSource() -> CGEventSource? {
+        let source = CGEventSource(stateID: .privateState)
+        // A replacement must never suppress the next physically typed key.
+        source?.localEventsSuppressionInterval = 0
+        for state in [CGEventSuppressionState.eventSuppressionStateSuppressionInterval, .eventSuppressionStateRemoteMouseDrag] {
+            source?.setLocalEventsFilterDuringSuppressionState([.permitLocalMouseEvents, .permitLocalKeyboardEvents, .permitSystemDefinedEvents], state: state)
+        }
+        return source
+    }
+
+    private static let ansiLetters: [UInt8: CGKeyCode] = Dictionary(uniqueKeysWithValues:
+        zip("abcdefghijklmnopqrstuvwxyz".utf8, [
+            kVK_ANSI_A, kVK_ANSI_B, kVK_ANSI_C, kVK_ANSI_D, kVK_ANSI_E, kVK_ANSI_F, kVK_ANSI_G,
+            kVK_ANSI_H, kVK_ANSI_I, kVK_ANSI_J, kVK_ANSI_K, kVK_ANSI_L, kVK_ANSI_M, kVK_ANSI_N,
+            kVK_ANSI_O, kVK_ANSI_P, kVK_ANSI_Q, kVK_ANSI_R, kVK_ANSI_S, kVK_ANSI_T, kVK_ANSI_U,
+            kVK_ANSI_V, kVK_ANSI_W, kVK_ANSI_X, kVK_ANSI_Y, kVK_ANSI_Z
+        ].map(CGKeyCode.init)))
+
+    private static func keyCode(for letter: Character) -> CGKeyCode? {
+        let lower = letter.lowercased()
+        if lower == "đ" { return CGKeyCode(kVK_ANSI_D) }
+        guard let ascii = lower.decomposedStringWithCanonicalMapping.utf8.first else { return nil }
+        return ansiLetters[ascii]
+    }
+
+    static func replacementEvents(delete: Int, text: String, clearCompletion: Bool = false,
+                                  breakCompletion: Bool = false, preserving inline: SelectedTextEdit? = nil,
+                                  releasing held: Set<Int64> = [], timestamp: CGEventTimestamp, source: CGEventSource) -> [CGEvent]? {
         var result: [CGEvent] = []
-        func appendPair(key: CGKeyCode, unicode: String? = nil) -> Bool {
+        var nextTimestamp = timestamp
+        var stillHeld = held
+        func stamp(_ event: CGEvent, unicode: String, flags: CGEventFlags) {
+            event.flags = flags
+            event.timestamp = nextTimestamp
+            nextTimestamp &+= 1_000
+            event.setIntegerValueField(.eventSourceUserData, value: Self.generated)
+            let units = Array(unicode.utf16)
+            event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+        }
+        func appendPair(key: CGKeyCode, unicode: String, flags: CGEventFlags = []) -> Bool {
+            // The app ignores a key-down for a key it still sees held, so let that key go first.
+            if stillHeld.remove(Int64(key)) != nil {
+                guard let release = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false) else { return false }
+                stamp(release, unicode: unicode, flags: [])
+                result.append(release)
+            }
             guard let down = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true),
                   let up = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: false) else { return false }
-            for event in [down, up] {
-                event.flags = []
-                event.timestamp = timestamp
-                event.setIntegerValueField(.eventSourceUserData, value: Self.generated)
-                if let unicode {
-                    let units = Array(unicode.utf16)
-                    event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
-                }
-            }
+            for event in [down, up] { stamp(event, unicode: unicode, flags: flags) }
             result += [down, up]
             return true
         }
+        // A forward delete removes the verified selection. If it disappeared and the caret is
+        // still at the end, this is a no-op. A backward delete could remove a typed letter.
+        if clearCompletion {
+            guard appendPair(key: CGKeyCode(kVK_ForwardDelete), unicode: String(UnicodeScalar(NSDeleteFunctionKey)!)) else { return nil }
+        }
+        if let inline {
+            let left = String(UnicodeScalar(NSLeftArrowFunctionKey)!)
+            let right = String(UnicodeScalar(NSRightArrowFunctionKey)!)
+            for _ in 0..<inline.trailing {
+                guard appendPair(key: CGKeyCode(kVK_LeftArrow), unicode: left) else { return nil }
+            }
+            for _ in 0..<inline.selection {
+                guard appendPair(key: CGKeyCode(kVK_LeftArrow), unicode: left, flags: .maskShift) else { return nil }
+            }
+            for letter in inline.text {
+                guard let key = keyCode(for: letter), appendPair(key: key, unicode: String(letter)) else { return nil }
+            }
+            for _ in 0..<inline.trailing {
+                guard appendPair(key: CGKeyCode(kVK_RightArrow), unicode: right) else { return nil }
+            }
+            return result
+        }
+        // Chromium and WebKit select an inline suggestion after the caret. A typed character replaces it,
+        // and one extra Backspace removes that character, so the word itself loses nothing.
         if breakCompletion {
-            guard appendPair(key: CGKeyCode(kVK_ANSI_A), unicode: completionBreaker) else { return nil }
+            guard appendPair(key: CGKeyCode(kVK_Space), unicode: completionBreaker) else { return nil }
         }
         for _ in 0..<(delete + (breakCompletion ? 1 : 0)) {
-            guard appendPair(key: CGKeyCode(kVK_Delete)) else { return nil }
+            guard appendPair(key: CGKeyCode(kVK_Delete), unicode: String(UnicodeScalar(NSDeleteCharacter)!)) else { return nil }
         }
+        // Some clients only insert the first character of a synthetic key-down.
         for letter in text {
-            guard appendPair(key: CGKeyCode(kVK_ANSI_A), unicode: String(letter)) else { return nil }
+            guard let key = keyCode(for: letter), appendPair(key: key, unicode: String(letter)) else { return nil }
         }
         return result
     }

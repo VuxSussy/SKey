@@ -31,7 +31,17 @@ for arch in arm64 x86_64; do
     xcrun swiftc -O -swift-version 5 -target "$arch-apple-macosx12.0"         "$root"/src/*.swift -o "$scratch/SKey-$arch"
 done
 lipo -create "$scratch/SKey-arm64" "$scratch/SKey-x86_64" -output "$app/Contents/MacOS/SKey"
-codesign --force --sign - "$app"
+# A stable certificate keeps the Accessibility permission across rebuilds (scripts/setup-signing.sh).
+identity="${SKEY_SIGN_IDENTITY:-SKey Local Signing}"
+signer="-"
+hash="$( (security find-certificate -c "$identity" -Z 2>/dev/null || true) | awk '/SHA-1 hash:/ { print $3; exit }')"
+if [[ -n "$hash" ]] && codesign --force --sign "$hash" "$app" 2>/dev/null &&
+   codesign --verify --strict "$app" 2>/dev/null; then
+    signer="$identity"
+else
+    codesign --force --sign - "$app"
+fi
 codesign --verify --strict "$app"
+printf 'Signed with: %s\n' "$([[ "$signer" == "-" ]] && echo 'ad-hoc (Accessibility must be granted again after each build)' || echo "$signer")" >&2
 mv "$app" "$output"
 printf '%s\n' "$output"
