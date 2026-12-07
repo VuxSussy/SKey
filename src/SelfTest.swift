@@ -3,6 +3,7 @@ import AppKit
 import Carbon
 import CoreGraphics
 import Foundation
+import SwiftUI
 
 func runSelfTests() {
     let cases = [
@@ -13,13 +14,19 @@ func runSelfTests() {
         ("truowngf", "trường"), ("truowfng", "trường"), ("NGUOWIF", "NGƯỜI"),
         ("quas gif gias", "quá gì giá"), ("Hoaf", "Hòa"), ("Toans", "Toán"),
         ("ngoais", "ngoái"), ("dduwowcj", "được"), ("coww", "cow"), ("ass", "as"),
-        ("Vieetjz", "Viet"), ("Ctrl-c", "Ctrl-c"), ("clear", "clear"), ("test", "tét"),
+        ("Vieetjz", "Viêt"), ("Ctrl-c", "Ctrl-c"), ("clear", "clear"), ("test", "tét"),
         ("chuyeenr ngoon nguwx", "chuyển ngôn ngữ"), ("HAYX", "HÃY"),
         ("giuwax", "giữa"), ("thuowr", "thuở"), ("quys", "quý"), ("nguyeenx", "nguyễn"),
         ("hoangf", "hoàng"), ("uoongs", "uống"), ("khuyur", "khuỷu"), ("class", "class"),
         ("huow", "huơ"), ("thuowng", "thương"), ("tuowi", "tươi"), ("dduowcj", "được"),
         ("hoiw", "hơi"), ("muaw", "mưa"), ("cuuws", "cứu"), ("xoawn", "xoăn"), ("guiwr", "gửi"),
-        ("ruouwj", "rượu"), ("nguoiwf", "người"), ("phair", "phải"), ("phari", "phải"), ("quaw", "quă")
+        ("ruouwj", "rượu"), ("nguoiwf", "người"), ("phair", "phải"), ("phari", "phải"), ("quaw", "quă"),
+        // Typed the way EVKey allows: marks after the letter they change, z taking off only the tone.
+        ("khongo", "không"), ("dadx", "đã"), ("dinhdj", "định"), ("nguwoif", "người"), ("tieengsz", "tiêng"),
+        ("dduowngz", "đươngz"), ("khuow", "khươ"), ("Kroong", "Krông"), ("giups", "giúp"), ("kanj", "kạn"),
+        ("booos", "boos"), ("www", "ww"), ("x]", "xư"), ("~as", "~á"),
+        // EVKey's spell check: no accents in words that cannot be Vietnamese, đ words included.
+        ("focus", "focus"), ("free", "free"), ("zoom", "zoom"), ("ddakas", "đakas"), ("terminal ", "terminal ")
     ]
     let burst = ("Tooi ddax gox tieengs Vieetj trong Claude Code. ", "Tôi đã gõ tiếng Việt trong Claude Code. ")
     for (raw, expected) in cases + [(String(repeating: burst.0, count: 80),
@@ -320,7 +327,7 @@ func runSelfTests() {
     }
     let vniCases = [("Tie61ng Vie65t", "Tiếng Việt"), ("d9u7o7ng2", "đường"), ("duong792", "đường"),
                     ("nguoi72", "người"), ("hoa2", "hòa"), ("mu7a", "mưa"), ("mua7", "mưa"), ("tha8ng", "thăng"),
-                    ("a66", "a6"), ("d99", "d9"), ("covid19", "covid19"), ("Vie65t0", "Viet"), ("2024", "2024"),
+                    ("a66", "a6"), ("d99", "d9"), ("covid19", "covid19"), ("Vie65t0", "Viêt"), ("2024", "2024"),
                     ("ho7i", "hơi"), ("qua8", "quă"), ("khuy3u", "khuỷu")]
     for (raw, expected) in vniCases {
         let got = typeOut(raw) { $0.method = .vni }
@@ -333,7 +340,7 @@ func runSelfTests() {
         precondition(got == expected, "modern \(raw): expected \(expected), got \(got)")
     }
     let wCases = [("tw", "tư"), ("nhwng", "nhưng"), ("ww", "w"), ("W", "Ư"), ("mwa", "mưa"), ("wf", "ừ"),
-                  ("ddw", "đư"), ("trwowngf", "trường"), ("wz", "w")]
+                  ("ddw", "đư"), ("trwowngf", "trường"), ("wz", "ưz")]
     for (raw, expected) in wCases {
         let got = typeOut(raw) { _ in }
         precondition(got == expected, "w \(raw): expected \(expected), got \(got)")
@@ -348,11 +355,13 @@ func runSelfTests() {
         let got = typeOut(raw) { $0.methods = [.telex, .vni] }
         precondition(got == expected, "Telex+VNI \(raw): expected \(expected), got \(got)")
     }
-    // English words come back as typed once they cannot be Vietnamese.
+    // Like EVKey, an English word keeps its accents while typed and comes back as typed at the space.
     for word in ["terminal", "server", "swift", "with", "address", "window", "class", "chrome", "Docker", "github"] {
-        let got = typeOut(word) { _ in }
-        precondition(got == word, "English \(word): got \(got)")
+        let got = typeOut(word + " ") { _ in }
+        precondition(got == word + " ", "English \(word): got \(got)")
     }
+    precondition(typeOut("terminal") { _ in } == "tẻminal")
+    precondition(typeOut("terminal ") { $0.autoRestore = false } == "tẻminal ")
     precondition(typeOut("terminal") { $0.spellCheck = false } == "tẻminal")
     precondition(typeOut("terminal ddi") { _ in } == "terminal đi", "a restored word must not leak into the next one")
     precondition(typeOut("flys") { _ in } == "flys")
@@ -370,6 +379,27 @@ func runSelfTests() {
     precondition(memory.backspace(into: &word) && word.text == "viêt")
     precondition(word.push("j") == .rewrite(delete: 2, insert: "ệt", previous: "viêt"))
     precondition(!memory.backspace(into: &word), "Backspace inside a word is ordinary")
+
+    // Backspace goes back over punctuation and a later word, as in EVKey.
+    var deep = WordHistory()
+    var current = TelexComposer()
+    for key in "khong" { _ = current.push(key) }
+    deep.space(after: current)
+    current.reset()
+    deep.space(after: current)
+    for key in "toi" { _ = current.push(key) }
+    for _ in 0..<3 {
+        precondition(!deep.backspace(into: &current))
+        current.backspace()
+    }
+    precondition(deep.backspace(into: &current) && current.isEmpty, "first the space")
+    precondition(deep.backspace(into: &current) && current.text == "khong", "then the comma brings the word back")
+    precondition(current.push("o") == .rewrite(delete: 3, insert: "ông", previous: "khong"))
+
+    // Old style: Backspace moves the tone back where a shorter word wants it.
+    var moving = TelexComposer()
+    for key in "toans" { _ = moving.push(key) }
+    precondition(moving.backspace() == .rewrite(delete: 3, insert: "óa", previous: "toán"))
 
     // Custom shortcuts.
     precondition(ToggleShortcut.commandShift.isValid && ToggleShortcut.commandShift.title == "⇧⌘")
@@ -404,6 +434,11 @@ func runSelfTests() {
     // Settings saved by an older SKey still load, with new options at their defaults.
     let oldInput = try! JSONDecoder().decode(InputPreferences.self, from: Data(#"{"method":"vni"}"#.utf8))
     precondition(oldInput.methods == [.vni] && oldInput.spellCheck && oldInput.shortcut == .commandShift)
+    let legacySpelling = try! JSONDecoder().decode(InputPreferences.self, from: Data(#"{"spellCheck":false}"#.utf8))
+    precondition(legacySpelling.spellCheck && !legacySpelling.autoRestore, "the old spell check choice becomes auto-restore")
+    let newSpelling = try! JSONDecoder().decode(InputPreferences.self,
+                                                from: Data(#"{"spellCheck":false,"autoRestore":true}"#.utf8))
+    precondition(!newSpelling.spellCheck && newSpelling.autoRestore)
     let badShortcut = try! JSONDecoder().decode(InputPreferences.self,
                                                 from: Data(#"{"shortcut":{"modifiers":131072}}"#.utf8))
     precondition(badShortcut.shortcut == .commandShift, "an unusable saved shortcut falls back to Command+Shift")
@@ -467,5 +502,226 @@ func runSelfTests() {
     precondition(playing.stopped().size == playing.badgeSize, "a hidden notification stops its GIF")
     gifStore.setEffectAnimation(nil)
     precondition(!gifStore.hasEffect)
-    print("Telex, VNI, typing options, protected text edits, shortcuts, icons, notification GIF and sound, and settings checks passed.")
+    // The whole key path as an app sees it: keys go through SKey, and only what reaches the app is typed.
+    // Like the apps that lost letters, this app ignores a second key-down for a key it still sees held.
+    struct KeyReader {
+        var text = ""
+        var held: Set<Int64> = []
+        mutating func receive(_ event: CGEvent) {
+            let code = event.getIntegerValueField(.keyboardEventKeycode)
+            if event.type == .keyUp { held.remove(code); return }
+            guard event.type == .keyDown else { return }
+            if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 && held.contains(code) { return }
+            held.insert(code)
+            if Int(code) == kVK_Delete {
+                if !text.isEmpty { text.removeLast() }
+                return
+            }
+            var count = 0
+            var units = [UniChar](repeating: 0, count: 8)
+            event.keyboardGetUnicodeString(maxStringLength: units.count, actualStringLength: &count, unicodeString: &units)
+            text += String(utf16CodeUnits: units, count: count)
+        }
+    }
+    enum Step {
+        case tap(CGEventType, CGEvent)
+        /// Reaches the app without passing SKey (the tap was off, or Secure Input was on).
+        case direct(CGEvent)
+    }
+    func key(_ key: Character, down: Bool, repeated: Bool = false) -> CGEvent {
+        let named: [Character: Int] = ["<": kVK_Delete, " ": kVK_Space, ".": kVK_ANSI_Period, ",": kVK_ANSI_Comma,
+                                      "[": kVK_ANSI_LeftBracket, "]": kVK_ANSI_RightBracket]
+        let code = named[key].map { CGKeyCode($0) } ?? KeyboardInput.keyCode(for: key)!
+        let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)!
+        let units = Array((key == "<" ? "\u{7F}" : String(key)).utf16)
+        event.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+        event.flags = key.isUppercase ? .maskShift : []
+        if repeated { event.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
+        return event
+    }
+    /// rollover: each key goes down before the previous one comes up, as in fast typing.
+    func strokes(_ text: String, rollover: Bool = false) -> [Step] {
+        var steps: [Step] = []
+        var waiting: (Character, CGEvent)?
+        for typed in text {
+            if let (previous, up) = waiting, previous.lowercased() == typed.lowercased() {
+                steps.append(.tap(.keyUp, up))
+                waiting = nil
+            }
+            steps.append(.tap(.keyDown, key(typed, down: true)))
+            if let (_, up) = waiting { steps.append(.tap(.keyUp, up)) }
+            waiting = (typed, key(typed, down: false))
+            if !rollover, let (_, up) = waiting {
+                steps.append(.tap(.keyUp, up))
+                waiting = nil
+            }
+        }
+        if let (_, up) = waiting { steps.append(.tap(.keyUp, up)) }
+        return steps
+    }
+    let tapUnderTest = KeyboardInput()
+    tapUnderTest.configure(InputPreferences())
+    func run(_ steps: [Step], in bundleID: String) -> KeyReader {
+        tapUnderTest.prepareForTesting(bundleID: bundleID)
+        var reader = KeyReader()
+        for step in steps {
+            switch step {
+            case let .tap(type, event):
+                if tapUnderTest.handle(type: type, event: event, post: { output, _ in reader.receive(output) }) {
+                    reader.receive(event)
+                }
+            case let .direct(event):
+                reader.receive(event)
+            }
+        }
+        return reader
+    }
+    let sentence = ("Tooi ddax gox tieengs Vieetj trong Claude Code. hieenj chuwx khongo dadx nguwoif tieng <s ",
+                    "Tôi đã gõ tiếng Việt trong Claude Code. hiện chữ không đã người tiéng ")
+    for app in ["com.microsoft.VSCode", "com.apple.Terminal", "com.apple.TextEdit", "com.google.Chrome"] {
+        for rollover in [false, true] {
+            let typed = run(strokes(String(repeating: sentence.0, count: 3), rollover: rollover), in: app)
+            let expected = String(repeating: sentence.1, count: 3)
+                // In a browser Backspace starts the word over, since it may only have closed a suggestion.
+                .replacingOccurrences(of: "người tiéng ", with: app == "com.google.Chrome" ? "người tiengs " : "người tiéng ")
+            precondition(typed.text == expected, "\(app) rollover=\(rollover): got \(typed.text)")
+            precondition(typed.held.isEmpty, "\(app) rollover=\(rollover): keys left down for the app")
+        }
+    }
+    let s = Character("s")
+    // Holding the tone key repeats it; its key-up must still reach the app, or the next s is dropped.
+    let repeatedTone = run(strokes("tieeng") + [.tap(.keyDown, key(s, down: true))] +
+                           (0..<3).map { _ in .tap(.keyDown, key(s, down: true, repeated: true)) } +
+                           [.tap(.keyUp, key(s, down: false))] + strokes(" sao sau"), in: "com.microsoft.VSCode")
+    precondition(repeatedTone.text == "tiếngsss sao sau" && repeatedTone.held.isEmpty, "got \(repeatedTone.text)")
+    // A key-up that never reached SKey must not make it swallow the next key-up of that key.
+    let missedUp = run(strokes("tieeng") + [.tap(.keyDown, key(s, down: true)), .direct(key(s, down: false))] +
+                       strokes(" sao sau", rollover: true), in: "com.microsoft.VSCode")
+    precondition(missedUp.text == "tiếng sao sau" && missedUp.held.isEmpty, "got \(missedUp.text)")
+    // macOS turned the tap off for a moment: the word starts over and typing goes on.
+    let turnedOff = run(strokes("tiee") + [.tap(.keyDown, key("n", down: true)), .tap(.tapDisabledByTimeout, CGEvent(source: nil)!),
+                                        .direct(key("n", down: false))] + strokes("gs vieejt"), in: "com.apple.Terminal")
+    precondition(turnedOff.text == "tiêngs việt" && turnedOff.held.isEmpty, "got \(turnedOff.text)")
+    // A click moves the caret, so the word starts over.
+    let click = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left)!
+    let clicked = run(strokes("tiee") + [.tap(.leftMouseDown, click)] + strokes("ngs"), in: "com.apple.TextEdit")
+    precondition(clicked.text == "tiêngs", "got \(clicked.text)")
+
+    // The watchdog rebuilds a tap that is typed at but gets nothing.
+    var beat = TapHeartbeat()
+    precondition(!beat.stalled(keyboard: 10, seen: 5, watching: true), "the first look only sets the baseline")
+    precondition(!beat.stalled(keyboard: 20, seen: 15, watching: true), "keys reach the tap")
+    precondition(!beat.stalled(keyboard: 22, seen: 15, watching: true), "a few keys can go to global shortcuts")
+    precondition(beat.stalled(keyboard: 30, seen: 15, watching: true), "typing that never reaches the tap")
+    precondition(!beat.stalled(keyboard: 50, seen: 15, watching: false), "Secure Input: no tap gets keys")
+    precondition(!beat.stalled(keyboard: 60, seen: 15, watching: true), "watching again starts a new baseline")
+    var wrapped = TapHeartbeat()
+    _ = wrapped.stalled(keyboard: UInt32.max - 1, seen: 0, watching: true)
+    precondition(wrapped.stalled(keyboard: 3, seen: 0, watching: true), "the keyboard counter wraps around")
+
+
+    // Drawn notifications: templates, saving, sizes, drawing geometry, pictures and sharing.
+    for template in HUDTemplate.allCases {
+        let design = template.design()
+        let saved = try! JSONDecoder().decode(HUDDesign.self, from: try! JSONEncoder().encode(design))
+        precondition(saved == design, "\(template) survives saving")
+        var normalized = design
+        normalized.normalize()
+        precondition(normalized == design, "\(template) is within the limits")
+    }
+    let squiggle = HUDPoints([CGPoint(x: 0.123456, y: 0.987654), CGPoint(x: 1, y: 0)])
+    let squiggleBack = try! JSONDecoder().decode(HUDPoints.self, from: try! JSONEncoder().encode(squiggle))
+    precondition(zip(squiggle.points, squiggleBack.points).allSatisfy { abs($0.x - $1.x) < 0.0001 && abs($0.y - $1.y) < 0.0001 })
+    var drawnHUD = HUDOptions()
+    var drawnLibrary = HUDDesignLibrary()
+    drawnLibrary.designs = [HUDTemplate.tile.design(), HUDTemplate.floating.design()]
+    drawnLibrary.english = drawnLibrary.designs[1].id
+    drawnHUD.designs = drawnLibrary
+    drawnHUD.style = .custom
+    drawnHUD.normalize()
+    precondition(drawnHUD.design(for: .vietnamese)?.name == "Ô phím" && drawnHUD.design(for: .english)?.name == "Chữ nổi",
+                 "each language shows its own design")
+    precondition(try! JSONDecoder().decode(HUDOptions.self, from: try! JSONEncoder().encode(drawnHUD)) == drawnHUD)
+    var emptyCustom = HUDOptions()
+    emptyCustom.style = .custom
+    emptyCustom.normalize()
+    precondition(emptyCustom.style == .capsule, "Tự thiết kế without any design falls back to a built-in style")
+
+    let designSuite = "com.sussydev.skey.test.designs." + UUID().uuidString
+    let designDefaults = UserDefaults(suiteName: designSuite)!
+    defer { designDefaults.removePersistentDomain(forName: designSuite) }
+    let designStore = AppearanceStore(defaults: designDefaults)
+    let firstDesign = designStore.addDesign(HUDTemplate.capsule.design())!
+    precondition(designStore.badgeSize(.vietnamese) == HUDStyle.capsule.size, "drawings wait until Tự thiết kế is on")
+    designStore.assignDesign(firstDesign, to: .vietnamese)
+    precondition(designStore.settings.hud.style == .custom && designStore.badgeSize(.vietnamese) == CGSize(width: 182, height: 50))
+    let dot = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4, bitsPerSample: 8, samplesPerPixel: 4,
+                               hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    let dotPNG = dot.representation(using: .png, properties: [:])!
+    let pictureID = designStore.addDesignImage(dotPNG)!
+    var withPicture = designStore.design(firstDesign)!
+    var pictureLayer = HUDLayer(kind: .image, frame: CGRect(x: 0, y: 0, width: 20, height: 20))
+    pictureLayer.imageID = pictureID
+    withPicture.layers.append(pictureLayer)
+    designStore.updateDesign(withPicture)
+    let importedDesign = try! designStore.importDesign(designStore.exportDesign(firstDesign)!)
+    let importedPicture = designStore.design(importedDesign)!.layers.last!.imageID!
+    precondition(importedPicture != pictureID && designStore.designImages(for: designStore.design(importedDesign)).count == 1,
+                 "a shared design brings its picture under a new name")
+    designStore.removeDesign(importedDesign)
+    precondition(designStore.designImages(for: designStore.design(firstDesign)).count == 1, "the original keeps its picture")
+    precondition((try? designStore.importDesign(Data("{}".utf8))) == nil, "other files are refused")
+    let reloadedDesigns = AppearanceStore(defaults: designDefaults)
+    precondition(reloadedDesigns.settings.hud.designs == designStore.settings.hud.designs)
+    precondition(reloadedDesigns.designImages(for: reloadedDesigns.design(firstDesign)).count == 1)
+
+    func opaquePixels<V: View>(_ view: V, _ size: CGSize) -> Int {
+        let host = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
+        host.frame = CGRect(origin: .zero, size: size)
+        host.layoutSubtreeIfNeeded()
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return 0 }
+        host.cacheDisplay(in: host.bounds, to: rep)
+        var count = 0
+        for x in 0..<rep.pixelsWide {
+            for y in 0..<rep.pixelsHigh where (rep.colorAt(x: x, y: y)?.alphaComponent ?? 0) > 0.5 { count += 1 }
+        }
+        return count * Int(size.width) / max(rep.pixelsWide, 1) * Int(size.height) / max(rep.pixelsHigh, 1)
+    }
+    let plainSettings = AppearanceSettings()
+    let drawnSize = CGSize(width: 200, height: 64)
+    precondition(opaquePixels(HUDDesignView(design: HUDTemplate.capsule.design(), settings: plainSettings, mode: .vietnamese,
+                                            icon: nil, images: [:]), drawnSize) > 182 * 50 * 3 / 4, "the capsule draws its background")
+    precondition(opaquePixels(HUDDesignView(design: HUDTemplate.blank.design(), settings: plainSettings, mode: .vietnamese,
+                                            icon: nil, images: [:]), drawnSize) == 0, "a blank page draws nothing")
+    var englishOnly = HUDTemplate.blank.design()
+    var englishLine = HUDGeometry.stroke([CGPoint(x: 10, y: 10), CGPoint(x: 190, y: 54)], paint: .fixed(0xFF0000), width: 6)
+    englishLine.languages = .english
+    englishOnly.layers = [englishLine]
+    precondition(opaquePixels(HUDDesignView(design: englishOnly, settings: plainSettings, mode: .english,
+                                            icon: nil, images: [:]), drawnSize) > 600, "a drawn line shows")
+    precondition(opaquePixels(HUDDesignView(design: englishOnly, settings: plainSettings, mode: .vietnamese,
+                                            icon: nil, images: [:]), drawnSize) == 0, "an English-only layer hides in Vietnamese")
+
+    let box = HUDLayer(kind: .rectangle, frame: CGRect(x: 10, y: 10, width: 40, height: 20))
+    precondition(HUDGeometry.resized(box, handle: HUDHandle(dx: 1, dy: 0), to: CGPoint(x: 70, y: 0), keepAspect: false).frame
+                 == CGRect(x: 10, y: 10, width: 60, height: 20), "dragging the right side keeps the left side")
+    var turnedBox = box
+    turnedBox.rotation = 90
+    let longer = HUDGeometry.resized(turnedBox, handle: HUDHandle(dx: 1, dy: 0), to: CGPoint(x: 30, y: 50), keepAspect: false)
+    precondition(abs(longer.width - 50) < 0.001 && abs(longer.center.x - 30) < 0.001 && abs(longer.center.y - 25) < 0.001,
+                 "a rotated layer grows along its own side")
+    let keptShape = HUDGeometry.resized(box, handle: HUDHandle(dx: 1, dy: 1), to: CGPoint(x: 130, y: 30), keepAspect: true)
+    precondition(abs(keptShape.width / keptShape.height - 2) < 0.001 && abs(keptShape.x - 10) < 0.001 && abs(keptShape.y - 10) < 0.001)
+    precondition(HUDGeometry.rotation(of: box, toward: CGPoint(x: 30, y: -100), step: nil) == 0)
+    precondition(HUDGeometry.rotation(of: box, toward: CGPoint(x: 130, y: 21), step: nil) == 90, "close to a right angle snaps")
+    precondition(HUDGeometry.rotation(of: box, toward: CGPoint(x: 130, y: 60), step: 15).truncatingRemainder(dividingBy: 15) == 0)
+    precondition(HUDGeometry.contains(turnedBox, CGPoint(x: 30, y: 38), slop: 0) && !HUDGeometry.contains(turnedBox, CGPoint(x: 48, y: 20), slop: 0))
+    let straight = (0...100).map { CGPoint(x: Double($0), y: Double($0) / 2) }
+    precondition(HUDGeometry.simplify(straight, tolerance: 0.35).count == 2)
+    let bent = Array(straight.prefix(51)) + (1...50).map { CGPoint(x: 50, y: 25 + Double($0)) }
+    precondition(HUDGeometry.simplify(bent, tolerance: 0.35).count == 3)
+    let flat = HUDGeometry.stroke([CGPoint(x: 10, y: 20), CGPoint(x: 30, y: 20)], paint: HUDPaint(.accent), width: 2)
+    precondition(flat.frame == CGRect(x: 10, y: 19.5, width: 20, height: 1) &&
+                 flat.points?.points == [CGPoint(x: 0, y: 0.5), CGPoint(x: 1, y: 0.5)])
+    print("Telex, VNI, typing options, key path, protected text edits, shortcuts, icons, notification GIF and sound, drawn notifications, and settings checks passed.")
 }

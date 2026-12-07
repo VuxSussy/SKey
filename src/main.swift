@@ -15,6 +15,10 @@ final class SKeyApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         repairTypingPermission: { [weak self] in self?.repairPermission() }
     )
     private var watchdog: Timer?
+    /// Keeps macOS from napping SKey: a napped event tap answers late, and macOS then turns it off.
+    private var typingActivity: NSObjectProtocol?
+    private let blockerItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let blockerSeparator = NSMenuItem.separator()
     private var wasReady = false
     private var frontBundleID: String?
     private var observers: [NSObjectProtocol] = []
@@ -22,8 +26,15 @@ final class SKeyApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var diagnosticsEnd: DispatchWorkItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        typingActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical], reason: "Gõ tiếng Việt")
         let menu = NSMenu()
         menu.delegate = self
+        blockerItem.isEnabled = false
+        blockerItem.isHidden = true
+        blockerSeparator.isHidden = true
+        menu.addItem(blockerItem)
+        menu.addItem(blockerSeparator)
         menu.addItem(item("Cài đặt SKey…", action: #selector(showSettings), key: ","))
         menu.addItem(.separator())
         for mode in [Mode.vietnamese, .english] {
@@ -94,6 +105,7 @@ final class SKeyApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         recheckKeyboard()
+        updateBlocker()
         for item in menu.items where item.action == #selector(selectMode(_:)) {
             guard let mode = Mode(rawValue: item.tag) else { continue }
             item.state = mode == keyboard.mode ? .on : .off
@@ -107,14 +119,26 @@ final class SKeyApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return item
     }
 
-    /// The event tap can fail at login or after an update until macOS grants access; keep trying quietly.
+    /// The event tap can fail at login or after an update until macOS grants access, and it can stop
+    /// getting keys while still listed as enabled; keep checking quietly and rebuild it when needed.
     private func startWatchdog() {
         watchdog?.invalidate()
         watchdog = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
-            guard let self, !self.keyboard.isReady else { return }
-            self.recheckKeyboard()
+            guard let self else { return }
+            if self.keyboard.isReady { self.keyboard.reviveIfStalled() }
+            if !self.keyboard.isReady { self.recheckKeyboard() }
+            self.updateBlocker()
         }
         watchdog?.tolerance = 0.5
+    }
+
+    /// Says in the status menu why Vietnamese typing cannot work right now (Secure Input, a second input method).
+    private func updateBlocker() {
+        let reason = keyboard.mode == .vietnamese ? KeyboardInput.typingBlocker() : nil
+        if blockerItem.title != reason ?? "" { blockerItem.title = reason ?? "" }
+        blockerItem.isHidden = reason == nil
+        blockerSeparator.isHidden = reason == nil
+        dashboard.typingBlocker = reason
     }
 
     private func recheckKeyboard() {

@@ -3,6 +3,7 @@ import AppKit
 import ApplicationServices
 import Carbon
 import CoreGraphics
+import IOKit
 import os
 
 let tapLog = Logger(subsystem: "com.sussydev.skey", category: "keyboard")
@@ -50,6 +51,19 @@ struct ModifierChord {
         guard armed, !cancelled else { return false }
         guard let keyDowns, let keyDownsWhenArmed else { return true }
         return keyDowns == keyDownsWhenArmed
+    }
+}
+
+/// Notices an event tap that macOS still lists as enabled but that no longer gets any keys.
+struct TapHeartbeat {
+    private var last: (keyboard: UInt32, seen: UInt64)?
+
+    /// keyboard: key-downs counted by the keyboard itself; seen: key-downs that reached the tap.
+    /// watching is false while keys cannot reach any tap (Secure Input, another user at the screen).
+    mutating func stalled(keyboard: UInt32, seen: UInt64, watching: Bool) -> Bool {
+        defer { last = watching ? (keyboard, seen) : nil }
+        guard watching, let last else { return false }
+        return keyboard &- last.keyboard >= 4 && seen == last.seen
     }
 }
 
@@ -270,6 +284,9 @@ final class KeyboardInput {
     private var diagnoseUntil: UInt64 = 0
     private var lastDiagnosed: UInt64 = 0
     private var diagnosticOutcome: String?
+    /// Key-downs that reached the tap, for the heartbeat. Only touched under the lock.
+    private var seenKeyDowns: UInt64 = 0
+    private var heartbeat = TapHeartbeat()
 
     /// Called on the main thread after the shortcut. nil: Vietnamese needs an ABC-style keyboard layout first.
     var onToggle: ((Mode?) -> Void)?
@@ -355,6 +372,70 @@ final class KeyboardInput {
 
     var keyboardLayoutActive: Bool { hasLayout }
 
+    /// For the self-test: Vietnamese on, as if the app with this bundle ID were in front.
+    func prepareForTesting(bundleID: String) {
+        locked {
+            hasLayout = true
+            currentMode = .vietnamese
+            updateForeground(nil, bundleID: bundleID)
+            resetWord()
+            chord = ModifierChord()
+            suppressedKeys.removeAll()
+            held.reset()
+        }
+    }
+
+    private var lastRevival = Date.distantPast
+
+    /// Called on the main thread by the watchdog. A tap can stay listed as enabled after it has stopped
+    /// getting keys; rebuild it when keys are typed but none reach it. Returns true when it was rebuilt.
+    @discardableResult
+    func reviveIfStalled() -> Bool {
+        guard let loop = tapThread.runLoop, locked({ tap }) != nil else { return false }
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        let onConsole = session?["kCGSSessionOnConsoleKey"] as? Bool ?? true
+        let keyboard = CGEventSource.counterForEventType(.hidSystemState, eventType: .keyDown)
+        let seen = locked { seenKeyDowns }
+        guard heartbeat.stalled(keyboard: keyboard, seen: seen, watching: onConsole && !IsSecureEventInputEnabled()),
+              Date().timeIntervalSince(lastRevival) > 10 else { return false }
+        lastRevival = Date()
+        tapLog.notice("tap stopped getting keys, recreated")
+        removeTap(from: loop)
+        heartbeat = TapHeartbeat()
+        refreshTap()
+        return true
+    }
+
+    private static let otherInputMethods = ["evkey", "openkey", "gotiengviet", "unikey"]
+
+    /// What keeps SKey from typing right now, in words for the status menu, or nil.
+    static func typingBlocker() -> String? {
+        let me = Bundle.main.bundleIdentifier?.lowercased()
+        let others = NSWorkspace.shared.runningApplications.filter { app in
+            guard let id = app.bundleIdentifier?.lowercased(), id != me else { return false }
+            return otherInputMethods.contains { id.contains($0) }
+        }.compactMap(\.localizedName)
+        if !others.isEmpty {
+            return "\(others.joined(separator: ", ")) đang chạy cùng SKey: hãy thoát để chữ không bị bỏ dấu hai lần"
+        }
+        guard IsSecureEventInputEnabled() else { return nil }
+        let owner = secureInputOwner() ?? "Một ứng dụng"
+        return "\(owner) đang khoá bàn phím (ô mật khẩu hoặc Secure Keyboard Entry), SKey tạm dừng"
+    }
+
+    /// The app that turned on Secure Input, as macOS records it for the console user.
+    private static func secureInputOwner() -> String? {
+        let root = IORegistryGetRootEntry(kIOMainPortDefault)
+        defer { IOObjectRelease(root) }
+        guard let users = IORegistryEntryCreateCFProperty(root, "IOConsoleUsers" as CFString, kCFAllocatorDefault, 0)?
+            .takeRetainedValue() as? [[String: Any]] else { return nil }
+        for user in users {
+            guard let pid = (user["kCGSSessionSecureInputPID"] as? NSNumber)?.int32Value, pid > 0 else { continue }
+            return NSRunningApplication(processIdentifier: pid)?.localizedName
+        }
+        return nil
+    }
+
     func start() {
         if frontObserver == nil {
             let front = NSWorkspace.shared.frontmostApplication
@@ -379,9 +460,9 @@ final class KeyboardInput {
         refreshTap()
     }
 
-    private func updateForeground(_ app: NSRunningApplication?) {
+    private func updateForeground(_ app: NSRunningApplication?, bundleID: String? = nil) {
         frontApp = app
-        let id = app?.bundleIdentifier ?? ""
+        let id = bundleID ?? app?.bundleIdentifier ?? ""
         let rule = rules[id]
         let typing = rule?.typing ?? .automatic
         let automatic = typing == .automatic
@@ -425,7 +506,11 @@ final class KeyboardInput {
             eventsOfInterest: mask, callback: { proxy, type, event, context in
                 guard let context else { return Unmanaged.passUnretained(event) }
                 let keyboard = Unmanaged<KeyboardInput>.fromOpaque(context).takeUnretainedValue()
-                return keyboard.handle(proxy: proxy, type: type, event: event) ? Unmanaged.passUnretained(event) : nil
+                let passes = keyboard.handle(type: type, event: event) { output, pause in
+                    if pause > 0 { usleep(pause) }
+                    output.tapPostEvent(proxy)
+                }
+                return passes ? Unmanaged.passUnretained(event) : nil
             }, userInfo: Unmanaged.passUnretained(self).toOpaque()),
             let runLoopSource = CFMachPortCreateRunLoopSource(nil, port, 0) else {
             tapLog.notice("tapCreate failed")
@@ -514,14 +599,21 @@ final class KeyboardInput {
         return false
     }
 
-    private func handle(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent) -> Bool {
+    /// Decides one event from the tap. post sends a replacement event to the app, after pausing that many µs.
+    func handle(type: CGEventType, event: CGEvent, post: (CGEvent, useconds_t) -> Void) -> Bool {
         let started = DispatchTime.now().uptimeNanoseconds
         lock.lock()
         defer { lock.unlock() }
         diagnosticOutcome = nil
-        let passes = process(proxy: proxy, type: type, event: event)
+        let passes = process(type: type, event: event, post: post)
         if type == .keyDown, event.getIntegerValueField(.eventSourceUserData) != Self.generated {
-            held.pressed(event.getIntegerValueField(.keyboardEventKeycode), passed: passes)
+            let code = event.getIntegerValueField(.keyboardEventKeycode)
+            seenKeyDowns &+= 1
+            // The app saw this key go down, so it must see it come up too. An auto-repeat of a swallowed
+            // tone key, or a key-up missed while keys could not reach the tap, would otherwise leave the
+            // key held down for the app, and the app then drops the next press of that key.
+            if passes { suppressedKeys.remove(code) }
+            held.pressed(code, passed: passes)
         }
         let finished = DispatchTime.now().uptimeNanoseconds
         // Only timings are logged, never which key was typed.
@@ -531,7 +623,7 @@ final class KeyboardInput {
         return passes
     }
 
-    private func process(proxy: CGEventTapProxy, type: CGEventType, event: CGEvent) -> Bool {
+    private func process(type: CGEventType, event: CGEvent, post: (CGEvent, useconds_t) -> Void) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             tapLog.notice("tap disabled by \(type == .tapDisabledByTimeout ? "timeout" : "user input", privacy: .public), re-enabled")
             resetWord()
@@ -555,31 +647,38 @@ final class KeyboardInput {
             return true
         }
 
+        let edit: KeystrokeEdit
         if code == kVK_Delete {
             if frontIsBrowser {
                 // In a browser Backspace can dismiss an inline suggestion without touching the word.
                 resetWord()
-            } else if !history.backspace(into: &composer) {
-                composer.backspace()
+                return true
             }
-            return true
+            if history.backspace(into: &composer) { return true }
+            edit = composer.backspace()
+        } else {
+            if event.getIntegerValueField(.keyboardEventAutorepeat) != 0 {
+                resetWord()
+                return true
+            }
+            guard let typed = character(in: event), TelexComposer.takes(typed) else {
+                resetWord()
+                return true
+            }
+            if restoreAfterSpace, !frontIsBrowser, composer.endsWord(typed) {
+                // As in EVKey, Backspace over the space or punctuation brings the word back for more accents.
+                let finished = composer.finishWord()
+                history.space(after: composer)
+                composer.reset()
+                edit = finished.followed(by: typed)
+            } else {
+                edit = composer.push(typed)
+                if restoreAfterSpace, !frontIsBrowser, let ended = composer.takeEndedWord() {
+                    history.space(after: ended)
+                }
+            }
         }
-        if event.getIntegerValueField(.keyboardEventAutorepeat) != 0 {
-            resetWord()
-            return true
-        }
-        guard let typed = character(in: event) else {
-            resetWord()
-            return true
-        }
-        if typed == " ", restoreAfterSpace, !frontIsBrowser {
-            // Keep the word so Backspace right after the space can bring it back for more accents.
-            history.space(after: composer)
-            composer.reset()
-            return true
-        }
-        history.clear()
-        guard case let .rewrite(delete, insertion, previous) = composer.push(typed) else { return true }
+        guard case let .rewrite(delete, insertion, previous) = edit else { return true }
 
         let completion = delete > 0 ? completionApp.map { BrowserCompletion.focusedField(in: $0, after: previous) } : nil
         if completion == .unrelatedSelection {
@@ -617,8 +716,8 @@ final class KeyboardInput {
         let keyDowns = ready.filter { $0.type == .keyDown }.count
         let terminalDelay = useconds_t(min(4_000, 12_000 / max(1, keyDowns - 1)))
         for (index, output) in ready.enumerated() {
-            if frontIsTerminal && selectionEdit == nil && index > 0 && output.type == .keyDown { usleep(terminalDelay) }
-            output.tapPostEvent(proxy)
+            let paced = frontIsTerminal && selectionEdit == nil && index > 0 && output.type == .keyDown
+            post(output, paced ? terminalDelay : 0)
         }
         return false
     }
@@ -649,7 +748,7 @@ final class KeyboardInput {
             kVK_ANSI_V, kVK_ANSI_W, kVK_ANSI_X, kVK_ANSI_Y, kVK_ANSI_Z
         ].map(CGKeyCode.init)))
 
-    private static func keyCode(for letter: Character) -> CGKeyCode? {
+    static func keyCode(for letter: Character) -> CGKeyCode? {
         let lower = letter.lowercased()
         if lower == "đ" { return CGKeyCode(kVK_ANSI_D) }
         guard let ascii = lower.decomposedStringWithCanonicalMapping.utf8.first else { return nil }

@@ -136,6 +136,7 @@ struct InputPreferences: Codable, Equatable {
     var methods: [InputMethod] = [.telex]
     var modernTone = false
     var spellCheck = true
+    var autoRestore = true
     var standaloneW = true
     var restoreAfterSpace = true
     var shortcut = ToggleShortcut.commandShift
@@ -143,7 +144,8 @@ struct InputPreferences: Codable, Equatable {
     var rules: [AppRule] = []
 
     var composer: ComposerOptions {
-        ComposerOptions(methods: Set(methods), modernTone: modernTone, spellCheck: spellCheck, standaloneW: standaloneW)
+        ComposerOptions(methods: Set(methods), modernTone: modernTone, spellCheck: spellCheck,
+                        autoRestore: autoRestore, standaloneW: standaloneW)
     }
 
     func uses(_ method: InputMethod) -> Bool { methods.contains(method) }
@@ -182,7 +184,15 @@ extension InputPreferences {
         let unique = InputMethod.allCases.filter(decoded.contains)
         methods = unique.isEmpty ? defaults.methods : unique
         modernTone = (try? saved.decodeIfPresent(Bool.self, forKey: .modernTone)) ?? defaults.modernTone
-        spellCheck = (try? saved.decodeIfPresent(Bool.self, forKey: .spellCheck)) ?? defaults.spellCheck
+        if let restore = try? saved.decodeIfPresent(Bool.self, forKey: .autoRestore) {
+            autoRestore = restore
+            spellCheck = (try? saved.decodeIfPresent(Bool.self, forKey: .spellCheck)) ?? defaults.spellCheck
+        } else {
+            // Up to SKey 0.7 "spellCheck" meant giving English words back. That choice now decides auto-restore,
+            // and checking spelling the way EVKey does starts on.
+            autoRestore = (try? saved.decodeIfPresent(Bool.self, forKey: .spellCheck)) ?? defaults.autoRestore
+            spellCheck = defaults.spellCheck
+        }
         standaloneW = (try? saved.decodeIfPresent(Bool.self, forKey: .standaloneW)) ?? defaults.standaloneW
         restoreAfterSpace = (try? saved.decodeIfPresent(Bool.self, forKey: .restoreAfterSpace)) ?? defaults.restoreAfterSpace
         let shortcut = (try? saved.decodeIfPresent(ToggleShortcut.self, forKey: .shortcut)) ?? defaults.shortcut

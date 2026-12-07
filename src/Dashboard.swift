@@ -11,11 +11,17 @@ final class Dashboard {
     private let status = SettingsStatus()
     private let input: InputPreferencesStore
     private var window: NSWindow?
+    private var designerWindow: NSWindow?
+    private var designerObserver: NSObjectProtocol?
     private weak var menuButton: NSStatusBarButton?
     private let requestTypingPermission: () -> Void
     private let repairTypingPermission: () -> Void
     /// Called when anything shown in the status menu changes.
     var onMenuChange: (() -> Void)?
+    /// Why typing is blocked right now, shown under the menu bar mark's tooltip.
+    var typingBlocker: String? {
+        didSet { if oldValue != typingBlocker { updateMenuButton() } }
+    }
 
     init(input: InputPreferencesStore, requestTypingPermission: @escaping () -> Void,
          repairTypingPermission: @escaping () -> Void) {
@@ -45,7 +51,7 @@ final class Dashboard {
             button.image = nil
             button.title = settings.menuTitle(mode)
         }
-        button.toolTip = "SKey · " + mode.title
+        button.toolTip = "SKey · " + mode.title + (typingBlocker.map { "\n" + $0 } ?? "")
         button.setAccessibilityLabel("SKey · " + mode.title)
     }
 
@@ -119,7 +125,10 @@ final class Dashboard {
                 chooseEffectFile: { [weak self] asset in self?.chooseEffectFile(asset) },
                 addApp: { [weak self] in self?.chooseApp() },
                 enableShortcut: requestTypingPermission,
-                repairPermission: repairTypingPermission
+                repairPermission: repairTypingPermission,
+                openDesigner: { [weak self] id in self?.openDesigner(id) },
+                importDesign: { [weak self] in self?.importDesign() },
+                exportDesign: { [weak self] id in self?.exportDesign(id) }
             ))
             if #available(macOS 13, *) { hosting.sizingOptions = [] }
             hosting.frame = container.bounds
@@ -186,8 +195,89 @@ final class Dashboard {
         }
     }
 
+    // MARK: Drawn notifications
+
+    private static let designFileType = UTType(filenameExtension: "skeyhud", conformingTo: .json) ?? .json
+
+    /// Opens the designer on one drawn notification. Pictures no design uses are dropped when it closes.
+    func openDesigner(_ id: UUID) {
+        guard let design = appearance.design(id) else { return }
+        let view = HUDDesigner(
+            appearance: appearance, design: design,
+            preview: { [weak self] mode, design in
+                guard let self else { return }
+                self.hud.show(mode, using: self.appearance, design: design)
+            },
+            chooseImage: { [weak self] completion in
+                guard let self, let window = self.designerWindow else { return }
+                self.chooseImage(in: window, completion)
+            })
+        let hosting = NSHostingView(rootView: view.id(id))
+        if #available(macOS 13, *) { hosting.sizingOptions = [] }
+        if designerWindow == nil {
+            let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1040, height: 660),
+                                 styleMask: [.titled, .closable, .resizable, .miniaturizable],
+                                 backing: .buffered, defer: false)
+            panel.identifier = NSUserInterfaceItemIdentifier("SKeyDesigner")
+            panel.isReleasedWhenClosed = false
+            panel.contentMinSize = NSSize(width: 880, height: 560)
+            panel.center()
+            designerObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.willCloseNotification, object: panel, queue: .main
+            ) { [weak self] _ in self?.appearance.pruneDesignImages() }
+            designerWindow = panel
+        }
+        designerWindow?.appearance = appearance.settings.window.native
+        designerWindow?.title = "Thiết kế thông báo"
+        designerWindow?.contentView = hosting
+        NSApp.activate(ignoringOtherApps: true)
+        designerWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    private func exportDesign(_ id: UUID) {
+        guard let window, let design = appearance.design(id), let data = appearance.exportDesign(id) else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [Self.designFileType]
+        panel.nameFieldStringValue = design.name
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                try data.write(to: url, options: .atomic)
+            } catch {
+                self?.status.error = "Không lưu được mẫu thông báo. Hãy chọn thư mục khác."
+            }
+        }
+    }
+
+    private func importDesign() {
+        guard let window else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [Self.designFileType, .json]
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let url = panel.url, let self else { return }
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            guard size <= 20_000_000, let data = try? Data(contentsOf: url) else {
+                self.status.error = "Không mở được tệp này."
+                return
+            }
+            do {
+                let id = try self.appearance.importDesign(data)
+                self.status.error = nil
+                self.status.focusedDesign = id
+            } catch AppearanceStore.DesignImportError.full {
+                self.status.error = "Đã đủ \(HUDDesignLibrary.maxDesigns) mẫu. Hãy xoá bớt một mẫu rồi nhập lại."
+            } catch {
+                self.status.error = "Tệp này không phải mẫu thông báo của SKey."
+            }
+        }
+    }
+
     private func chooseImage(_ completion: @escaping (Data) -> Void) {
         guard let window else { return }
+        chooseImage(in: window, completion)
+    }
+
+    private func chooseImage(in window: NSWindow, _ completion: @escaping (Data) -> Void) {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.png, .jpeg, .tiff, .gif, .heic, .icns]
         panel.beginSheetModal(for: window) { [weak self] response in

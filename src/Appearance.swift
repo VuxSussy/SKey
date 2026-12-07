@@ -65,13 +65,14 @@ enum WindowAppearance: Int, Codable, CaseIterable {
 }
 
 enum HUDStyle: String, Codable, CaseIterable {
-    case capsule, tile, banner
+    case capsule, tile, banner, custom
 
     var title: String {
         switch self {
         case .capsule: return "Viên nang"
         case .tile: return "Ô phím"
         case .banner: return "Thẻ ngang"
+        case .custom: return "Tự thiết kế"
         }
     }
 
@@ -80,6 +81,7 @@ enum HUDStyle: String, Codable, CaseIterable {
         case .capsule: return CGSize(width: 182, height: 50)
         case .tile: return CGSize(width: 80, height: 72)
         case .banner: return CGSize(width: 202, height: 66)
+        case .custom: return CGSize(width: 200, height: 64)
         }
     }
 
@@ -88,6 +90,7 @@ enum HUDStyle: String, Codable, CaseIterable {
         case .capsule: return "capsule"
         case .tile: return "square"
         case .banner: return "rectangle"
+        case .custom: return "paintbrush.pointed"
         }
     }
 }
@@ -389,6 +392,15 @@ struct HUDOptions: Codable, Equatable {
     private var custom: HUDPresentation?
     private var type: HUDTypography?
     private var fx: HUDEffect?
+    private var library: HUDDesignLibrary?
+
+    /// Notifications the user drew, used when the style is "Tự thiết kế".
+    var designs: HUDDesignLibrary {
+        get { library ?? HUDDesignLibrary() }
+        set { library = newValue.designs.isEmpty ? nil : newValue }
+    }
+
+    func design(for mode: Mode) -> HUDDesign? { designs.design(for: mode) }
 
     var effect: HUDEffect {
         get { fx ?? HUDEffect() }
@@ -419,6 +431,10 @@ struct HUDOptions: Codable, Equatable {
         var entrance = effect
         entrance.normalize()
         effect = entrance
+        var drawn = designs
+        drawn.normalize()
+        designs = drawn
+        if style == .custom && drawn.designs.isEmpty { style = .capsule }
     }
 }
 
@@ -518,6 +534,9 @@ final class AppearanceStore: ObservableObject {
         self.iconAssets = Dictionary(uniqueKeysWithValues: keys.compactMap { key in
             defaults.data(forKey: key).map { (key, $0) }
         })
+        self.designImageData = defaults.dictionary(forKey: Self.designImagesKey)?
+            .compactMapValues { $0 as? Data } ?? [:]
+        pruneDesignImages()
     }
 
     func savePalette(named name: String) {
@@ -589,9 +608,9 @@ final class AppearanceStore: ObservableObject {
     /// The notification plays the user's GIF behind it.
     var hasEffect: Bool { effectAnimation != nil }
 
-    func stage(_ mode: Mode, scale: CGFloat, start: Date, motion: Bool) -> HUDStage {
-        let size = settings.hud.badgeSize
-        return HUDStage(badge: badge(mode, scale: scale), animation: motion ? effectAnimation : nil, start: start,
+    func stage(_ mode: Mode, scale: CGFloat, start: Date, motion: Bool, design trial: HUDDesign? = nil) -> HUDStage {
+        let size = badgeSize(mode, design: trial)
+        return HUDStage(badge: badge(mode, scale: scale, design: trial), animation: motion ? effectAnimation : nil, start: start,
                         scale: scale, badgeSize: CGSize(width: size.width * scale, height: size.height * scale),
                         shadow: settings.hud.typography.shadow)
     }
@@ -632,9 +651,159 @@ final class AppearanceStore: ObservableObject {
         return key + ":" + String(hash, radix: 16)
     }
 
-    func badge(_ mode: Mode, scale: CGFloat) -> HUDBadge {
-        HUDBadge(settings: settings, mode: mode, icon: icon(mode, for: .notification),
-                 iconRevision: iconRevision, scale: scale)
+    func badge(_ mode: Mode, scale: CGFloat, design trial: HUDDesign? = nil) -> HUDBadge {
+        let design = activeDesign(mode, trial: trial)
+        return HUDBadge(settings: settings, mode: mode, icon: icon(mode, for: .notification),
+                        iconRevision: iconRevision, scale: scale, design: design, images: designImages(for: design))
+    }
+
+    // MARK: Drawn notifications
+
+    private static let designImagesKey = "hud.design.images"
+    static let maxDesignImages = 24
+    @Published private var designImageData: [String: Data]
+    private var decodedDesignImages: [String: NSImage] = [:]
+
+    func design(_ id: UUID?) -> HUDDesign? { settings.hud.designs.design(id) }
+
+    /// The drawn design a notification shows: one being tried out, or the language's own when "Tự thiết kế" is on.
+    func activeDesign(_ mode: Mode, trial: HUDDesign? = nil) -> HUDDesign? {
+        trial ?? (settings.hud.style == .custom ? settings.hud.design(for: mode) : nil)
+    }
+
+    func badgeSize(_ mode: Mode, design trial: HUDDesign? = nil) -> CGSize {
+        activeDesign(mode, trial: trial)?.size ?? settings.hud.badgeSize
+    }
+
+    func designImages(for design: HUDDesign?) -> [String: NSImage] {
+        guard let design else { return [:] }
+        var images: [String: NSImage] = [:]
+        for id in Set(design.layers.compactMap(\.imageID)) {
+            if let cached = decodedDesignImages[id] {
+                images[id] = cached
+            } else if let image = designImageData[id].flatMap(NSImage.init(data:)) {
+                decodedDesignImages[id] = image
+                images[id] = image
+            }
+        }
+        return images
+    }
+
+    /// Keeps a picture for drawn notifications and returns its name, or nil when there are too many.
+    func addDesignImage(_ png: Data) -> String? {
+        guard designImageData.count < Self.maxDesignImages else { return nil }
+        let id = UUID().uuidString
+        designImageData[id] = png
+        saveDesignImages()
+        return id
+    }
+
+    /// Forgets pictures that no drawn notification uses any more.
+    func pruneDesignImages() {
+        let used = settings.hud.designs.imageIDs
+        let unused = designImageData.keys.filter { !used.contains($0) }
+        guard !unused.isEmpty else { return }
+        for id in unused {
+            designImageData[id] = nil
+            decodedDesignImages[id] = nil
+        }
+        saveDesignImages()
+    }
+
+    private func saveDesignImages() {
+        if designImageData.isEmpty {
+            defaults.removeObject(forKey: Self.designImagesKey)
+        } else {
+            defaults.set(designImageData, forKey: Self.designImagesKey)
+        }
+    }
+
+    func updateDesign(_ design: HUDDesign) {
+        var library = settings.hud.designs
+        guard let index = library.designs.firstIndex(where: { $0.id == design.id }) else { return }
+        var clean = design
+        clean.normalize()
+        library.designs[index] = clean
+        settings.hud.designs = library
+    }
+
+    /// Adds a copy of the design under a new ID. nil when the library is full.
+    @discardableResult
+    func addDesign(_ design: HUDDesign) -> UUID? {
+        var library = settings.hud.designs
+        guard library.designs.count < HUDDesignLibrary.maxDesigns else { return nil }
+        var fresh = design
+        fresh.id = UUID()
+        fresh.normalize()
+        library.designs.append(fresh)
+        if library.design(library.vietnamese) == nil { library.vietnamese = fresh.id }
+        if library.design(library.english) == nil { library.english = fresh.id }
+        settings.hud.designs = library
+        return fresh.id
+    }
+
+    @discardableResult
+    func duplicateDesign(_ id: UUID) -> UUID? {
+        guard var copy = design(id) else { return nil }
+        copy.name = String(copy.name.prefix(30)) + " (bản sao)"
+        return addDesign(copy)
+    }
+
+    func removeDesign(_ id: UUID) {
+        var hud = settings.hud
+        var library = hud.designs
+        library.designs.removeAll { $0.id == id }
+        if library.vietnamese == id { library.vietnamese = library.designs.first?.id }
+        if library.english == id { library.english = library.designs.first?.id }
+        hud.designs = library
+        if library.designs.isEmpty && hud.style == .custom { hud.style = .capsule }
+        settings.hud = hud
+        pruneDesignImages()
+    }
+
+    /// Shows this design when switching to the language, and turns on "Tự thiết kế".
+    func assignDesign(_ id: UUID, to mode: Mode) {
+        var hud = settings.hud
+        var library = hud.designs
+        guard library.design(id) != nil else { return }
+        if mode == .english { library.english = id } else { library.vietnamese = id }
+        hud.designs = library
+        hud.style = .custom
+        settings.hud = hud
+    }
+
+    /// The design and its pictures as a file to share.
+    func exportDesign(_ id: UUID) -> Data? {
+        guard let design = design(id) else { return nil }
+        var images: [String: Data] = [:]
+        for name in Set(design.layers.compactMap(\.imageID)) { images[name] = designImageData[name] }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try? encoder.encode(HUDDesignFile(design: design, images: images))
+    }
+
+    enum DesignImportError: Error { case unreadable, full }
+
+    /// Adds a shared design. Its pictures get new names so they never replace the user's own.
+    func importDesign(_ data: Data) throws -> UUID {
+        guard let file = try? JSONDecoder().decode(HUDDesignFile.self, from: data),
+              file.format == HUDDesignFile.formatName else { throw DesignImportError.unreadable }
+        guard settings.hud.designs.designs.count < HUDDesignLibrary.maxDesigns else { throw DesignImportError.full }
+        var design = file.design
+        var renamed: [String: String] = [:]
+        for (name, png) in file.images where design.layers.contains(where: { $0.imageID == name }) {
+            guard png.count <= 3_000_000, NSImage(data: png) != nil, let id = addDesignImage(png) else { continue }
+            renamed[name] = id
+        }
+        for index in design.layers.indices {
+            if let name = design.layers[index].imageID { design.layers[index].imageID = renamed[name] }
+        }
+        design.layers.removeAll { $0.kind == .image && $0.imageID == nil }
+        guard let id = addDesign(design) else {
+            pruneDesignImages()
+            throw DesignImportError.full
+        }
+        return id
     }
 }
 
@@ -644,8 +813,19 @@ struct HUDBadge: View {
     let icon: NSImage?
     let iconRevision: Int
     var scale: CGFloat = 1
+    var design: HUDDesign?
+    var images: [String: NSImage] = [:]
 
     var body: some View {
+        if let design {
+            HUDDesignView(design: design, settings: settings, mode: mode, icon: icon, images: images, scale: scale)
+        } else {
+            standard
+        }
+    }
+
+    @ViewBuilder
+    private var standard: some View {
         let shape = settings.hud.style
         let color = settings.background(mode)
         Group {
@@ -692,7 +872,7 @@ struct HUDBadge: View {
         switch settings.hud.style {
         case .capsule: return 25
         case .tile: return 18
-        case .banner: return 13
+        case .banner, .custom: return 13
         }
     }
 
@@ -729,6 +909,8 @@ final class HUD {
     private var badge: NSHostingView<HUDStage>?
     private var visibleMode: Mode?
     private var shownAt = Date()
+    /// A design being tried from the designer, shown instead of the language's own.
+    private var trial: HUDDesign?
 
     init() {
         panel.isOpaque = false
@@ -753,7 +935,7 @@ final class HUD {
 
     func refresh(using appearance: AppearanceStore) {
         guard let mode = visibleMode else { return }
-        if !appearance.settings.hud.enabled || !render(mode, using: appearance) { hide() }
+        if (!appearance.settings.hud.enabled && trial == nil) || !render(mode, using: appearance) { hide() }
     }
 
     private func render(_ mode: Mode, using appearance: AppearanceStore) -> Bool {
@@ -764,14 +946,14 @@ final class HUD {
         guard let screen = (settings.hud.presentation.screen == .pointer ? pointerScreen : screens.first)
                            ?? screens.first else { return false }
         let scale = CGFloat(settings.hud.scale)
-        let size = settings.hud.badgeSize
+        let size = appearance.badgeSize(mode, design: trial)
         let badgeSize = CGSize(width: size.width * scale, height: size.height * scale)
         let position = settings.hud.position.origin(size: badgeSize, in: screen.visibleFrame,
                                                     margin: settings.hud.presentation.edgeMargin)
         let motion = appearance.hasEffect && motionAllowed
         // The GIF spills around the badge, so the panel grows while the badge keeps its place.
         let padding = motion ? HUDStage.padding * scale : 0
-        let content = appearance.stage(mode, scale: scale, start: shownAt, motion: motion)
+        let content = appearance.stage(mode, scale: scale, start: shownAt, motion: motion, design: trial)
         if let badge {
             badge.rootView = content
         } else {
@@ -785,9 +967,10 @@ final class HUD {
         return true
     }
 
-    func show(_ mode: Mode, using appearance: AppearanceStore) {
+    func show(_ mode: Mode, using appearance: AppearanceStore, design: HUDDesign? = nil) {
         let settings = appearance.settings
-        guard settings.hud.enabled else { hide(); return }
+        trial = design
+        guard settings.hud.enabled || design != nil else { hide(); return }
         shownAt = Date()
         guard render(mode, using: appearance) else { hide(); return }
         visibleMode = mode

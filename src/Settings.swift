@@ -47,6 +47,8 @@ final class SettingsStatus: ObservableObject {
     @Published var permissionGranted = false
     @Published var layoutActive = true
     @Published var error: String?
+    /// The drawn notification picked in the list, for editing, copying or removing.
+    @Published var focusedDesign: UUID?
 }
 
 struct SettingsView: View {
@@ -60,6 +62,9 @@ struct SettingsView: View {
     let addApp: () -> Void
     let enableShortcut: () -> Void
     let repairPermission: () -> Void
+    let openDesigner: (UUID) -> Void
+    let importDesign: () -> Void
+    let exportDesign: (UUID) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var previewMode: Mode = .vietnamese
@@ -68,6 +73,7 @@ struct SettingsView: View {
     @State private var sample = ""
     @State private var namingPalette = false
     @State private var paletteName = ""
+    @State private var designToDelete: HUDDesign?
 
     private var page: SettingsPage { status.page }
     private var dark: Bool { colorScheme == .dark }
@@ -326,10 +332,14 @@ struct SettingsView: View {
                 HStack(spacing: 8) {
                     ForEach(HUDStyle.allCases, id: \.self) { style in styleButton(style) }
                 }
-                Picker("Nội dung", selection: $appearance.settings.hud.presentation.content) {
-                    ForEach(HUDContent.allCases, id: \.self) { Text($0.title).tag($0) }
+                if appearance.settings.hud.style == .custom {
+                    designControls
+                } else {
+                    Picker("Nội dung", selection: $appearance.settings.hud.presentation.content) {
+                        ForEach(HUDContent.allCases, id: \.self) { Text($0.title).tag($0) }
+                    }
+                    .labelsHidden().pickerStyle(.segmented)
                 }
-                .labelsHidden().pickerStyle(.segmented)
 
                 slider("Kích thước thông báo", value: $appearance.settings.hud.scale,
                        range: 0.65...1.75, step: 0.05, formatted: percent(appearance.settings.hud.scale))
@@ -345,15 +355,20 @@ struct SettingsView: View {
                     .disabled(appearance.settings.hud.position == .center)
 
                 Divider()
-                section("Chi tiết thông báo")
-                slider("Kích thước biểu tượng", value: $appearance.settings.hud.presentation.iconScale,
-                       range: 0.7...1.3, step: 0.05, formatted: percent(appearance.settings.hud.presentation.iconScale))
-                    .disabled(appearance.settings.hud.presentation.content == .label)
-                slider("Độ bo góc", value: $appearance.settings.hud.presentation.cornerScale,
-                       range: 0...1.5, step: 0.05, formatted: percent(appearance.settings.hud.presentation.cornerScale))
+                if appearance.settings.hud.style == .custom {
+                    Toggle("Đổ bóng quanh thông báo", isOn: $appearance.settings.hud.typography.shadow)
+                        .font(.system(size: 13))
+                } else {
+                    section("Chi tiết thông báo")
+                    slider("Kích thước biểu tượng", value: $appearance.settings.hud.presentation.iconScale,
+                           range: 0.7...1.3, step: 0.05, formatted: percent(appearance.settings.hud.presentation.iconScale))
+                        .disabled(appearance.settings.hud.presentation.content == .label)
+                    slider("Độ bo góc", value: $appearance.settings.hud.presentation.cornerScale,
+                           range: 0...1.5, step: 0.05, formatted: percent(appearance.settings.hud.presentation.cornerScale))
 
-                Divider()
-                typographyControls
+                    Divider()
+                    typographyControls
+                }
 
                 Divider()
                 slider("Thời gian hiện", value: $appearance.settings.hud.duration,
@@ -365,9 +380,10 @@ struct SettingsView: View {
             .disabled(!appearance.settings.hud.enabled)
             HStack {
                 Spacer()
-                Button("Đặt lại thông báo") { appearance.settings.hud = HUDOptions() }
+                // Resetting keeps the notifications the user drew.
+                Button("Đặt lại thông báo") { appearance.settings.hud = freshNotification }
                     .controlSize(.small)
-                    .disabled(appearance.settings.hud == HUDOptions())
+                    .disabled(appearance.settings.hud == freshNotification)
             }
         }
     }
@@ -413,9 +429,21 @@ struct SettingsView: View {
         value.formatted(.percent.precision(.fractionLength(0)))
     }
 
+    private var freshNotification: HUDOptions {
+        var fresh = HUDOptions()
+        fresh.designs = appearance.settings.hud.designs
+        return fresh
+    }
+
     private func styleButton(_ style: HUDStyle) -> some View {
         let selected = style == appearance.settings.hud.style
         return Button {
+            if style == .custom && appearance.settings.hud.designs.designs.isEmpty {
+                // Start from the style in use, so the first drawing looks like what the user already had.
+                var first = HUDTemplate.matching(appearance.settings.hud.style).design()
+                first.name = "Thông báo của tôi"
+                status.focusedDesign = appearance.addDesign(first)
+            }
             appearance.settings.hud.style = style
         } label: {
             VStack(spacing: 7) {
@@ -432,6 +460,120 @@ struct SettingsView: View {
         .buttonStyle(.plain)
         .accessibilityLabel(style.title)
         .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    // MARK: Drawn notifications
+
+    private var designControls: some View {
+        let library = appearance.settings.hud.designs
+        let focused = library.design(status.focusedDesign) ?? library.design(for: previewMode)
+        return VStack(alignment: .leading, spacing: 10) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 136), spacing: 8)], spacing: 8) {
+                ForEach(library.designs) { design in designCard(design, focused: design.id == focused?.id) }
+            }
+            HStack(spacing: 6) {
+                Button {
+                    if let focused { openDesigner(focused.id) }
+                } label: {
+                    Label("Vẽ…", systemImage: "paintbrush.pointed")
+                }
+                .disabled(focused == nil)
+                Menu("Mẫu mới") {
+                    ForEach(HUDTemplate.allCases) { template in
+                        Button(template.title) {
+                            guard let id = appearance.addDesign(template.design()) else { return }
+                            status.focusedDesign = id
+                            openDesigner(id)
+                        }
+                    }
+                }
+                .fixedSize()
+                .disabled(library.designs.count >= HUDDesignLibrary.maxDesigns)
+                Spacer()
+                Menu {
+                    Button("Nhân bản") {
+                        if let focused { status.focusedDesign = appearance.duplicateDesign(focused.id) }
+                    }
+                    .disabled(focused == nil || library.designs.count >= HUDDesignLibrary.maxDesigns)
+                    Button("Xuất mẫu…") { if let focused { exportDesign(focused.id) } }
+                        .disabled(focused == nil)
+                    Button("Nhập mẫu…") { importDesign() }
+                    Divider()
+                    Button("Xoá mẫu…") { designToDelete = focused }
+                        .disabled(focused == nil || library.designs.count <= 1)
+                } label: {
+                    Label("Thêm", systemImage: "ellipsis.circle")
+                }
+                .fixedSize()
+            }
+            note("Bấm VI hoặc EN trên một mẫu để dùng mẫu đó khi chuyển sang ngôn ngữ ấy. Nhấp đúp vào mẫu để vẽ.")
+        }
+        .confirmationDialog("Xoá mẫu “\(designToDelete?.name ?? "")”?",
+                            isPresented: Binding(get: { designToDelete != nil }, set: { if !$0 { designToDelete = nil } }),
+                            titleVisibility: .visible) {
+            Button("Xoá", role: .destructive) {
+                if let design = designToDelete { appearance.removeDesign(design.id) }
+                status.focusedDesign = nil
+                designToDelete = nil
+            }
+            Button("Huỷ", role: .cancel) { designToDelete = nil }
+        } message: {
+            Text("Mẫu này và các ảnh chỉ nó dùng sẽ bị xoá hẳn.")
+        }
+    }
+
+    private func designCard(_ design: HUDDesign, focused: Bool) -> some View {
+        let library = appearance.settings.hud.designs
+        let mode: Mode = library.design(for: .english)?.id == design.id && library.design(for: .vietnamese)?.id != design.id
+            ? .english : .vietnamese
+        let scale = min(112 / design.width, 46 / design.height, 1)
+        return VStack(alignment: .leading, spacing: 7) {
+            ZStack {
+                LinearGradient(colors: [RGB(dark ? 0x1E3133 : 0xDCE6E3).color, accent.opacity(dark ? 0.27 : 0.22)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                HUDDesignView(design: design, settings: appearance.settings, mode: mode,
+                              icon: appearance.icon(mode, for: .notification),
+                              images: appearance.designImages(for: design), scale: scale)
+            }
+            .frame(height: 58)
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            HStack(spacing: 4) {
+                Text(design.name).font(.system(size: 11, weight: .medium)).lineLimit(1)
+                Spacer(minLength: 2)
+                designChip(design.id, .vietnamese)
+                designChip(design.id, .english)
+            }
+        }
+        .padding(7)
+        .background(focused ? accent.opacity(0.13) : sidebarBackground, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(focused ? accent.opacity(0.7) : rule))
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) {
+            status.focusedDesign = design.id
+            openDesigner(design.id)
+        }
+        .onTapGesture { status.focusedDesign = design.id }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(design.name)
+        .accessibilityAddTraits(focused ? .isSelected : [])
+    }
+
+    private func designChip(_ id: UUID, _ mode: Mode) -> some View {
+        let used = appearance.settings.hud.designs.design(for: mode)?.id == id
+        return Button {
+            appearance.assignDesign(id, to: mode)
+        } label: {
+            Text(mode == .english ? "EN" : "VI")
+                .font(.system(size: 9, weight: .bold))
+                .frame(width: 22, height: 16)
+                .foregroundColor(used ? appearance.settings.palette.accent.foreground : muted)
+                .background(used ? accent : Color.clear, in: RoundedRectangle(cornerRadius: 4))
+                .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(used ? accent : rule))
+        }
+        .buttonStyle(.plain)
+        .help(used ? "Đang dùng khi chuyển sang \(mode.title.lowercased())" : "Dùng khi chuyển sang \(mode.title.lowercased())")
+        .accessibilityLabel("Dùng cho \(mode.title)")
+        .accessibilityAddTraits(used ? .isSelected : [])
     }
 
     // MARK: Typing
@@ -459,12 +601,15 @@ struct SettingsView: View {
             VStack(alignment: .leading, spacing: 12) {
                 section("Khi gõ")
                 option("Kiểm tra chính tả", isOn: $input.preferences.spellCheck,
-                       detail: "Chỉ bỏ dấu khi từ có thể là tiếng Việt. Từ tiếng Anh như terminal, server, class được trả lại đúng phím đã gõ.")
+                       detail: "Như EVKey: từ không thể là tiếng Việt thì không bỏ thêm dấu, nên focus, free, zoom giữ nguyên. Dấu đã bỏ trước đó vẫn giữ.")
+                option("Tự khôi phục từ sai chính tả", isOn: $input.preferences.autoRestore,
+                       detail: "Khi gõ dấu cách hoặc dấu câu, từ không phải tiếng Việt như tẻminal được trả lại đúng phím đã gõ: terminal.")
+                    .disabled(!input.preferences.spellCheck)
                 option("Gõ w thành ư", isOn: $input.preferences.standaloneW,
                        detail: "Telex: w → ư, nhw → như. Gõ ww để ra chữ w.")
                     .disabled(!input.preferences.uses(.telex))
                 option("Sửa lại từ vừa gõ sau dấu cách", isOn: $input.preferences.restoreAfterSpace,
-                       detail: "Lỡ bấm dấu cách khi chưa bỏ dấu? Xóa dấu cách rồi gõ tiếp phím dấu, từ trước sẽ được sửa.")
+                       detail: "Lỡ bấm dấu cách hay dấu câu khi chưa bỏ dấu? Xóa lùi rồi gõ tiếp phím dấu, từ trước sẽ được sửa.")
             }
 
             VStack(alignment: .leading, spacing: 8) {
@@ -974,8 +1119,9 @@ struct SettingsView: View {
             let frame = CGRect(origin: .zero, size: geometry.size)
             let settings = appearance.settings
             let desktop = CGRect(x: 0, y: 0, width: frame.width, height: max(0, frame.height - 17))
-            let badge = settings.hud.badgeSize
-            let scale = min(0.61 * settings.hud.scale, max(0, desktop.width - 10) / badge.width)
+            let badge = appearance.badgeSize(previewMode)
+            let scale = min(0.61 * settings.hud.scale, max(0, desktop.width - 10) / badge.width,
+                            max(0, desktop.height - 10) / badge.height)
             let size = CGSize(width: badge.width * scale, height: badge.height * scale)
             let margin = 5 + settings.hud.presentation.edgeMargin * 0.25
             let origin = settings.hud.position.origin(size: size, in: desktop, margin: margin)
