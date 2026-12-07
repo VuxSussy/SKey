@@ -262,6 +262,15 @@ final class KeyboardInput {
     private var held = HeldKeys()
     private var frontIsBrowser = false
     private var frontDisabled = false
+    private var frontIsVirtualMachine = false
+    private let clipboard = GuestClipboard()
+    /// Hands accented text to a virtual machine. The self-test swaps it for a fake clipboard.
+    lazy var guestPaste: (String) -> Void = { [clipboard] in clipboard.put($0) }
+    /// Waits after a paste so the guest takes it before the next key. The self-test skips the wait.
+    var settle: (useconds_t) -> Void = { usleep($0) }
+    /// Parallels copies the Mac clipboard into the guest shortly after it changes.
+    static let clipboardSyncDelay: useconds_t = 100_000
+    static let pasteSettleDelay: useconds_t = 80_000
     private var frontApp: NSRunningApplication?
     private var history = WordHistory()
     private var shortcut = ToggleShortcut.commandShift
@@ -408,6 +417,12 @@ final class KeyboardInput {
 
     private static let otherInputMethods = ["evkey", "openkey", "gotiengviet", "unikey"]
 
+    /// Parallels (its window and its Windows apps in Coherence), VMware Fusion, UTM and VirtualBox.
+    static func isVirtualMachine(_ id: String) -> Bool {
+        id == "com.parallels.desktop.console" || id == "com.parallels.vm" || id.hasPrefix("com.parallels.winapp.") ||
+            id.hasPrefix("com.vmware.fusion") || id == "com.utmapp.UTM" || id.hasPrefix("org.virtualbox.app")
+    }
+
     /// What keeps SKey from typing right now, in words for the status menu, or nil.
     static func typingBlocker() -> String? {
         let me = Bundle.main.bundleIdentifier?.lowercased()
@@ -467,6 +482,9 @@ final class KeyboardInput {
         let typing = rule?.typing ?? .automatic
         let automatic = typing == .automatic
         frontDisabled = rule?.language == .disabled
+        // A virtual machine turns key codes into keys for the guest and drops the text, so accented
+        // letters reach it by pasting, as EVKey does.
+        frontIsVirtualMachine = automatic && Self.isVirtualMachine(id)
         frontIsBrowser = typing == .browser || (automatic && Self.browserIDs.contains(id))
         frontIsTerminal = typing == .steady ||
             (automatic && (Self.terminalIDs.contains(id) || Self.steadyIDs.contains(id)))
@@ -680,6 +698,33 @@ final class KeyboardInput {
         }
         guard case let .rewrite(delete, insertion, previous) = edit else { return true }
 
+        // Plain lowercase letters still go as keys. Anything else is erased and pasted with ⌘V.
+        if frontIsVirtualMachine, !insertion.allSatisfy({ $0.isASCII && !$0.isUppercase }) {
+            guard let events, let erase = Self.replacementEvents(delete: delete, text: "", releasing: held.down,
+                                                                 timestamp: event.timestamp, source: events),
+                  let paste = Self.pasteEvents(releasing: held.down,
+                                               timestamp: event.timestamp &+ CGEventTimestamp(erase.count + 1) * 1_000,
+                                               source: events) else {
+                resetWord()
+                return true
+            }
+            suppressedKeys.insert(code)
+            let releases = Set((erase + paste).filter { $0.type == .keyDown }.map { $0.getIntegerValueField(.keyboardEventKeycode) })
+                .intersection(held.down)
+            held.releasedEarly(releases)
+            diagnosticOutcome = "paste del=\(delete) ins=\(insertion.count)"
+            for output in erase { post(output, 0) }
+            guestPaste(insertion)
+            for output in paste {
+                let key = output.getIntegerValueField(.keyboardEventKeycode)
+                let wait = key == kVK_Command && output.type == .keyDown ? Self.clipboardSyncDelay
+                    : key == kVK_ANSI_V && output.type == .keyUp && output.flags.contains(.maskCommand) ? 5_000 : 0
+                post(output, wait)
+            }
+            settle(Self.pasteSettleDelay)
+            return false
+        }
+
         let completion = delete > 0 ? completionApp.map { BrowserCompletion.focusedField(in: $0, after: previous) } : nil
         if completion == .unrelatedSelection {
             resetWord()
@@ -755,6 +800,22 @@ final class KeyboardInput {
         return ansiLetters[ascii]
     }
 
+    /// ⌘V, letting go first of a V the app still sees held.
+    static func pasteEvents(releasing held: Set<Int64> = [], timestamp: CGEventTimestamp, source: CGEventSource) -> [CGEvent]? {
+        let v = CGKeyCode(kVK_ANSI_V), command = CGKeyCode(kVK_Command)
+        var keys: [(CGKeyCode, Bool, CGEventFlags)] = held.contains(Int64(v)) ? [(v, false, [])] : []
+        keys += [(command, true, .maskCommand), (v, true, .maskCommand), (v, false, .maskCommand), (command, false, [])]
+        var result: [CGEvent] = []
+        for (index, (key, down, flags)) in keys.enumerated() {
+            guard let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: down) else { return nil }
+            event.flags = flags
+            event.timestamp = timestamp &+ CGEventTimestamp(index) * 1_000
+            event.setIntegerValueField(.eventSourceUserData, value: generated)
+            result.append(event)
+        }
+        return result
+    }
+
     static func replacementEvents(delete: Int, text: String, clearCompletion: Bool = false,
                                   breakCompletion: Bool = false, preserving inline: SelectedTextEdit? = nil,
                                   releasing held: Set<Int64> = [], timestamp: CGEventTimestamp, source: CGEventSource) -> [CGEvent]? {
@@ -817,5 +878,59 @@ final class KeyboardInput {
             guard let key = keyCode(for: letter), appendPair(key: key, unicode: String(letter)) else { return nil }
         }
         return result
+    }
+}
+
+/// The shared clipboard as a way into a virtual machine. The user's own clipboard comes back once typing
+/// pauses, unless something else has copied in the meantime.
+final class GuestClipboard {
+    private let pasteboard: NSPasteboard
+    private let restoreDelay: TimeInterval
+    private let lock = NSLock()
+    private var saved: [[NSPasteboard.PasteboardType: Data]]?
+    private var ours = -1
+    private var generation = 0
+    /// Clipboard managers skip items marked this way (nspasteboard.org).
+    private static let markers = [NSPasteboard.PasteboardType("org.nspasteboard.TransientType"),
+                                  NSPasteboard.PasteboardType("org.nspasteboard.AutoGeneratedType")]
+
+    init(pasteboard: NSPasteboard = .general, restoreDelay: TimeInterval = 1) {
+        self.pasteboard = pasteboard
+        self.restoreDelay = restoreDelay
+    }
+
+    func put(_ text: String) {
+        lock.lock()
+        if saved == nil || pasteboard.changeCount != ours {
+            saved = pasteboard.pasteboardItems?.map { item in
+                Dictionary(item.types.compactMap { type in item.data(forType: type).map { (type, $0) } },
+                           uniquingKeysWith: { first, _ in first })
+            } ?? []
+        }
+        pasteboard.clearContents()
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        for marker in Self.markers { item.setData(Data(), forType: marker) }
+        pasteboard.writeObjects([item])
+        ours = pasteboard.changeCount
+        generation += 1
+        let current = generation
+        lock.unlock()
+        DispatchQueue.main.asyncAfter(deadline: .now() + restoreDelay) { [weak self] in self?.restore(after: current) }
+    }
+
+    private func restore(after current: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard current == generation, let saved else { return }
+        self.saved = nil
+        guard pasteboard.changeCount == ours else { return }
+        pasteboard.clearContents()
+        let items = saved.map { contents -> NSPasteboardItem in
+            let item = NSPasteboardItem()
+            for (type, data) in contents { item.setData(data, forType: type) }
+            return item
+        }
+        if !items.isEmpty { pasteboard.writeObjects(items) }
     }
 }
