@@ -1,6 +1,8 @@
 # SKey
 
-SKey là bộ gõ tiếng Việt độc lập cho macOS của SussyDev. SKey hỗ trợ Telex và VNI, xử lý phím bằng bộ gõ viết bằng Swift, chuyển Anh/Việt bằng `⌘⇧` (hoặc phím tắt bạn chọn) và hiển thị thông báo khi đổi ngôn ngữ.
+![SKey, bộ gõ tiếng Việt cho macOS](resources/banner.png)
+
+SKey là bộ gõ tiếng Việt độc lập cho macOS của VuxSussy. SKey hỗ trợ Telex và VNI, xử lý phím bằng bộ gõ viết bằng Swift, chuyển Anh/Việt bằng `⌘⇧` (hoặc phím tắt bạn chọn) và hiển thị thông báo khi đổi ngôn ngữ.
 
 ## Cài đặt
 
