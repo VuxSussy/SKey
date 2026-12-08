@@ -148,6 +148,7 @@ final class SKeyApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func applicationActivated(_ bundleID: String?) {
         frontBundleID = bundleID
+        defer { updateBlocker() }
         guard let bundleID else { return }
         let preferences = input.preferences
         var target: Mode?

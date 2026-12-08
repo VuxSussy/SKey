@@ -174,6 +174,12 @@ func runSelfTests() {
     precondition(RewriteCaret.assess(CFRange(location: 6, length: 0), in: "em tai nò", after: "tai") == .matches)
     precondition(RewriteCaret.assess(CFRange(location: 6, length: 0), in: "em tro nò", after: "tai") == .mismatch)
     precondition(RewriteCaret.assess(CFRange(location: 3, length: 2), in: "tai nò", after: "tai") == .mismatch)
+    // Codex's Dot composer counts its caret without the paragraph break or chip that AXValue has.
+    precondition(RewriteCaret.assess(CFRange(location: 11, length: 0), in: "dòng một\nviê", after: "viê") == .matches)
+    precondition(RewriteCaret.assess(CFRange(location: 4, length: 0), in: "\u{FFFC} viê", after: "viê") == .matches)
+    precondition(RewriteCaret.assess(CFRange(location: 6, length: 0), in: "\u{FFFC}a\nb viê", after: "viê") == .matches)
+    precondition(RewriteCaret.assess(CFRange(location: 3, length: 0), in: "a\ntro viê", after: "viê") == .mismatch)
+    precondition(RewriteCaret.assess(CFRange(location: 20, length: 0), in: "a\nviê", after: "viê") == .mismatch)
     let longEdit = SelectedTextEdit(delete: 4, insert: "ường", previous: "truong")!
     precondition(longEdit.selection == 2 && longEdit.trailing == 2 && longEdit.text == "ườ")
     let selectedLong = KeyboardInput.replacementEvents(delete: 4, text: "ường", preserving: longEdit,
@@ -507,6 +513,8 @@ func runSelfTests() {
     struct KeyReader {
         var text = ""
         var held: Set<Int64> = []
+        /// Set for a virtual machine guest: it types by key code and ignores the text, and ⌘V pastes this.
+        var guestClipboard: (() -> String)?
         mutating func receive(_ event: CGEvent) {
             let code = event.getIntegerValueField(.keyboardEventKeycode)
             if event.type == .keyUp { held.remove(code); return }
@@ -515,6 +523,16 @@ func runSelfTests() {
             held.insert(code)
             if Int(code) == kVK_Delete {
                 if !text.isEmpty { text.removeLast() }
+                return
+            }
+            if let guestClipboard {
+                if event.flags.contains(.maskCommand) {
+                    if Int(code) == kVK_ANSI_V { text += guestClipboard() }
+                    return
+                }
+                let named: [Int: Character] = [kVK_Space: " ", kVK_ANSI_Period: ".", kVK_ANSI_Comma: ","]
+                let letter = named[Int(code)] ?? "abcdefghijklmnopqrstuvwxyz".first { KeyboardInput.keyCode(for: $0) == CGKeyCode(code) }
+                if let letter { text += event.flags.contains(.maskShift) ? letter.uppercased() : String(letter) }
                 return
             }
             var count = 0
@@ -559,11 +577,17 @@ func runSelfTests() {
         if let (_, up) = waiting { steps.append(.tap(.keyUp, up)) }
         return steps
     }
+    final class Clipboard { var text = "" }
+    let clipboard = Clipboard()
     let tapUnderTest = KeyboardInput()
     tapUnderTest.configure(InputPreferences())
-    func run(_ steps: [Step], in bundleID: String) -> KeyReader {
+    tapUnderTest.guestPaste = { clipboard.text = $0 }
+    tapUnderTest.settle = { _ in }
+    func run(_ steps: [Step], in bundleID: String, guest: Bool = false) -> KeyReader {
         tapUnderTest.prepareForTesting(bundleID: bundleID)
+        clipboard.text = ""
         var reader = KeyReader()
+        if guest { reader.guestClipboard = { clipboard.text } }
         for step in steps {
             switch step {
             case let .tap(type, event):
@@ -602,6 +626,40 @@ func runSelfTests() {
     let turnedOff = run(strokes("tiee") + [.tap(.keyDown, key("n", down: true)), .tap(.tapDisabledByTimeout, CGEvent(source: nil)!),
                                         .direct(key("n", down: false))] + strokes("gs vieejt"), in: "com.apple.Terminal")
     precondition(turnedOff.text == "tiêngs việt" && turnedOff.held.isEmpty, "got \(turnedOff.text)")
+    // A virtual machine types by key code and drops the text, so accented letters are pasted, as in EVKey.
+    let lostMarks = run(strokes("tieengs Vieetj "), in: "com.apple.TextEdit", guest: true)
+    precondition(lostMarks.text == "tieng Viet ", "the guest model should drop marks, got \(lostMarks.text)")
+    for vm in ["com.parallels.desktop.console", "com.parallels.vm",
+               "com.parallels.winapp.f84a3e55d2a5134a7bcd191345471db1.de84ce7bbbc149f2a1ea59f95ad97b21"] {
+        for rollover in [false, true] {
+            let guest = run(strokes(sentence.0, rollover: rollover), in: vm, guest: true)
+            precondition(guest.text == sentence.1 && guest.held.isEmpty, "\(vm): got \(guest.text)")
+        }
+    }
+    let undone = run(strokes("tieengss Vieetjj "), in: "com.parallels.desktop.console", guest: true)
+    let undoneHere = run(strokes("tieengss Vieetjj "), in: "com.apple.TextEdit")
+    precondition(undone.text == undoneHere.text, "got \(undone.text), not \(undoneHere.text)")
+    precondition(KeyboardInput.isVirtualMachine("com.vmware.fusion") && !KeyboardInput.isVirtualMachine("com.apple.Terminal"))
+    // The user's clipboard comes back after the pastes, unless something else copied in between.
+    let board = NSPasteboard(name: NSPasteboard.Name("com.sussydev.skey.selftest"))
+    defer { board.releaseGlobally() }
+    let guestBoard = GuestClipboard(pasteboard: board, restoreDelay: 0.05)
+    board.clearContents()
+    board.setString("của tôi", forType: .string)
+    guestBoard.put("ê")
+    guestBoard.put("ếng")
+    precondition(board.string(forType: .string) == "ếng")
+    RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+    precondition(board.string(forType: .string) == "của tôi", "got \(board.string(forType: .string) ?? "nil")")
+    guestBoard.put("ệt")
+    board.clearContents()
+    board.setString("mới chép", forType: .string)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+    precondition(board.string(forType: .string) == "mới chép")
+    let pasteKeys = KeyboardInput.pasteEvents(releasing: [Int64(kVK_ANSI_V)], timestamp: 0, source: CGEventSource(stateID: .privateState)!)!
+    precondition(pasteKeys.map { $0.getIntegerValueField(.keyboardEventKeycode) } ==
+        [kVK_ANSI_V, kVK_Command, kVK_ANSI_V, kVK_ANSI_V, kVK_Command].map(Int64.init) &&
+        pasteKeys.allSatisfy { $0.getIntegerValueField(.eventSourceUserData) == KeyboardInput.generated })
     // A click moves the caret, so the word starts over.
     let click = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left)!
     let clicked = run(strokes("tiee") + [.tap(.leftMouseDown, click)] + strokes("ngs"), in: "com.apple.TextEdit")
