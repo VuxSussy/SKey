@@ -174,6 +174,12 @@ func runSelfTests() {
     precondition(RewriteCaret.assess(CFRange(location: 6, length: 0), in: "em tai nò", after: "tai") == .matches)
     precondition(RewriteCaret.assess(CFRange(location: 6, length: 0), in: "em tro nò", after: "tai") == .mismatch)
     precondition(RewriteCaret.assess(CFRange(location: 3, length: 2), in: "tai nò", after: "tai") == .mismatch)
+    // Codex's Dot composer counts its caret without the paragraph break or chip that AXValue has.
+    precondition(RewriteCaret.assess(CFRange(location: 11, length: 0), in: "dòng một\nviê", after: "viê") == .matches)
+    precondition(RewriteCaret.assess(CFRange(location: 4, length: 0), in: "\u{FFFC} viê", after: "viê") == .matches)
+    precondition(RewriteCaret.assess(CFRange(location: 6, length: 0), in: "\u{FFFC}a\nb viê", after: "viê") == .matches)
+    precondition(RewriteCaret.assess(CFRange(location: 3, length: 0), in: "a\ntro viê", after: "viê") == .mismatch)
+    precondition(RewriteCaret.assess(CFRange(location: 20, length: 0), in: "a\nviê", after: "viê") == .mismatch)
     let longEdit = SelectedTextEdit(delete: 4, insert: "ường", previous: "truong")!
     precondition(longEdit.selection == 2 && longEdit.trailing == 2 && longEdit.text == "ườ")
     let selectedLong = KeyboardInput.replacementEvents(delete: 4, text: "ường", preserving: longEdit,

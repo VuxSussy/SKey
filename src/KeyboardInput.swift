@@ -147,6 +147,25 @@ private struct FocusedTextField {
                     selection: hasRange ? selection : nil, value: values[3] as? String)
     }
 
+    /// For diagnostics: the field's shape and where the word sits in it, never its text.
+    func summary(for word: String) -> String {
+        let length = value.map { String(($0 as NSString).length) } ?? "nil"
+        var wordEnd = "nil", fit = "none"
+        if let value {
+            let field = value as NSString
+            let found = field.range(of: word, options: .backwards)
+            wordEnd = found.location == NSNotFound ? "none" : String(found.location + found.length)
+            if let selection, let index = RewriteCaret.counting(selection.location, in: field, after: word) {
+                fit = RewriteCaret.countings[index].name
+            }
+        }
+        let caret = selection.map { "\($0.location),\($0.length)" } ?? "nil"
+        let lineBreaks = value?.utf16.filter { $0 == 0x0A }.count ?? 0
+        let objects = value?.utf16.filter { $0 == 0xFFFC }.count ?? 0
+        return "role=\(role) secure=\(secure) len=\(length) sel=\(caret) word=\(word.utf16.count) " +
+            "wordEnd=\(wordEnd) nl=\(lineBreaks) obj=\(objects) fit=\(fit)"
+    }
+
     func relation(to word: String) -> RewriteCaret {
         if secure { return .mismatch }
         guard role == kAXTextFieldRole || role == kAXTextAreaRole,
@@ -159,12 +178,38 @@ enum RewriteCaret {
     case unknown, matches, mismatch
 
     static func assess(_ caret: CFRange, in value: String, after word: String) -> Self {
-        let field = value as NSString
+        guard !word.isEmpty else { return .unknown }
+        guard caret.length == 0 else { return .mismatch }
+        return counting(caret.location, in: value as NSString, after: word) != nil ? .matches : .mismatch
+    }
+
+    /// Characters AXValue has that a Chromium editor may leave out when it counts the caret: the line
+    /// break between paragraphs, and U+FFFC for an embedded chip. Codex's Dot composer counts its
+    /// caret one short of the text, so a check at the raw offset never found the word.
+    static let countings: [(name: String, skipped: Set<unichar>)] =
+        [("raw", []), ("nl", [0x0A]), ("obj", [0xFFFC]), ("nl+obj", [0x0A, 0xFFFC])]
+
+    /// The first counting under which the word ends at the caret, as an index into countings.
+    static func counting(_ caret: Int, in field: NSString, after word: String) -> Int? {
         let length = word.utf16.count
-        guard length > 0 else { return .unknown }
-        guard caret.length == 0, caret.location >= length, caret.location <= field.length else { return .mismatch }
-        let before = field.substring(with: NSRange(location: caret.location - length, length: length))
-        return before == word ? .matches : .mismatch
+        for (index, counting) in countings.enumerated() {
+            guard let end = valueOffset(caret, in: field, skipping: counting.skipped),
+                  end >= length else { continue }
+            if field.substring(with: NSRange(location: end - length, length: length)) == word { return index }
+        }
+        return nil
+    }
+
+    /// Where a caret counted without the skipped characters sits in the value, or nil past its end.
+    private static func valueOffset(_ caret: Int, in field: NSString, skipping skipped: Set<unichar>) -> Int? {
+        guard caret >= 0 else { return nil }
+        guard !skipped.isEmpty else { return caret <= field.length ? caret : nil }
+        var counted = 0, index = 0
+        while index < field.length, counted < caret {
+            if !skipped.contains(field.character(at: index)) { counted += 1 }
+            index += 1
+        }
+        return counted == caret ? index : nil
     }
 }
 
@@ -732,9 +777,15 @@ final class KeyboardInput {
         }
         let candidate = SelectedTextEdit(delete: delete, insert: insertion, previous: previous)
         var selectionEdit: SelectedTextEdit?
+        var fieldNote = ""
         if let candidate, let editorApp {
-            let caret = FocusedTextField.read(in: editorApp)?.relation(to: previous) ?? .unknown
+            let field = FocusedTextField.read(in: editorApp)
+            let caret = field?.relation(to: previous) ?? .unknown
+            if DispatchTime.now().uptimeNanoseconds < diagnoseUntil {
+                fieldNote = " ax[\(field?.summary(for: previous) ?? "none") caret=\(caret)]"
+            }
             if frontIsCodex && caret == .mismatch {
+                diagnosticOutcome = "codex-skip del=\(delete) ins=\(insertion.count)" + fieldNote
                 resetWord()
                 return true
             }
@@ -757,7 +808,7 @@ final class KeyboardInput {
         held.releasedEarly(releases)
         diagnosticOutcome = "rewrite del=\(delete) ins=\(insertion.count) events=\(ready.count)" +
             (releases.isEmpty ? "" : " released=\(releases.count)") +
-            (selectionEdit != nil ? " select" : "") + (frontIsTerminal && selectionEdit == nil ? " paced" : "")
+            (selectionEdit != nil ? " select" : "") + (frontIsTerminal && selectionEdit == nil ? " paced" : "") + fieldNote
         let keyDowns = ready.filter { $0.type == .keyDown }.count
         let terminalDelay = useconds_t(min(4_000, 12_000 / max(1, keyDowns - 1)))
         for (index, output) in ready.enumerated() {
