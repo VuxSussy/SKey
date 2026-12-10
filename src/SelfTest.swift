@@ -636,6 +636,15 @@ func runSelfTests() {
             precondition(guest.text == sentence.1 && guest.held.isEmpty, "\(vm): got \(guest.text)")
         }
     }
+    // Plain letters after the accent are typed after the paste, not pasted along with it.
+    precondition(KeyboardInput.guestSplit("ện") == ("ệ", "n") && KeyboardInput.guestSplit("ười") == ("ườ", "i") &&
+                 KeyboardInput.guestSplit("Việt") == ("Việ", "t") && KeyboardInput.guestSplit("ế") == ("ế", ""))
+    var pastes: [String] = []
+    tapUnderTest.guestPaste = { clipboard.text = $0; pastes.append($0) }
+    let codex = run(strokes("hieenj taij nguwowif ", rollover: true), in: "com.parallels.desktop.console", guest: true)
+    tapUnderTest.guestPaste = { clipboard.text = $0 }
+    precondition(codex.text == "hiện tại người " && codex.held.isEmpty, "got \(codex.text)")
+    precondition(pastes.contains("ệ") && pastes.allSatisfy { $0.last.map { !("a"..."z").contains($0) } ?? false }, "got \(pastes)")
     let undone = run(strokes("tieengss Vieetjj "), in: "com.parallels.desktop.console", guest: true)
     let undoneHere = run(strokes("tieengss Vieetjj "), in: "com.apple.TextEdit")
     precondition(undone.text == undoneHere.text, "got \(undone.text), not \(undoneHere.text)")
@@ -660,6 +669,9 @@ func runSelfTests() {
     precondition(pasteKeys.map { $0.getIntegerValueField(.keyboardEventKeycode) } ==
         [kVK_ANSI_V, kVK_Command, kVK_ANSI_V, kVK_ANSI_V, kVK_Command].map(Int64.init) &&
         pasteKeys.allSatisfy { $0.getIntegerValueField(.eventSourceUserData) == KeyboardInput.generated })
+    // ⌘ must wait for Parallels to copy the clipboard into the guest, or the guest pastes the old text.
+    precondition(pasteKeys.map(KeyboardInput.pasteWait) == [0, KeyboardInput.clipboardSyncDelay, 0, 5_000, 0],
+                 "got \(pasteKeys.map(KeyboardInput.pasteWait))")
     // A click moves the caret, so the word starts over.
     let click = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left)!
     let clicked = run(strokes("tiee") + [.tap(.leftMouseDown, click)] + strokes("ngs"), in: "com.apple.TextEdit")

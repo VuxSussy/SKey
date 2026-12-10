@@ -745,28 +745,30 @@ final class KeyboardInput {
 
         // Plain lowercase letters still go as keys. Anything else is erased and pasted with ⌘V.
         if frontIsVirtualMachine, !insertion.allSatisfy({ $0.isASCII && !$0.isUppercase }) {
+            // Plain letters after the last accented one are typed once the paste has landed. Codex CLI on
+            // Windows takes keys that arrive together as one paste, and showed "hiện" as "hiệện".
+            let (pasted, typed) = Self.guestSplit(insertion)
             guard let events, let erase = Self.replacementEvents(delete: delete, text: "", releasing: held.down,
                                                                  timestamp: event.timestamp, source: events),
                   let paste = Self.pasteEvents(releasing: held.down,
                                                timestamp: event.timestamp &+ CGEventTimestamp(erase.count + 1) * 1_000,
-                                               source: events) else {
+                                               source: events),
+                  let tail = Self.replacementEvents(delete: 0, text: typed, releasing: held.down,
+                                                    timestamp: event.timestamp &+ CGEventTimestamp(erase.count + paste.count + 2) * 1_000,
+                                                    source: events) else {
                 resetWord()
                 return true
             }
             suppressedKeys.insert(code)
-            let releases = Set((erase + paste).filter { $0.type == .keyDown }.map { $0.getIntegerValueField(.keyboardEventKeycode) })
+            let releases = Set((erase + paste + tail).filter { $0.type == .keyDown }.map { $0.getIntegerValueField(.keyboardEventKeycode) })
                 .intersection(held.down)
             held.releasedEarly(releases)
-            diagnosticOutcome = "paste del=\(delete) ins=\(insertion.count)"
+            diagnosticOutcome = "paste del=\(delete) ins=\(pasted.count)+\(typed.count)"
             for output in erase { post(output, 0) }
-            guestPaste(insertion)
-            for output in paste {
-                let key = output.getIntegerValueField(.keyboardEventKeycode)
-                let wait = key == kVK_Command && output.type == .keyDown ? Self.clipboardSyncDelay
-                    : key == kVK_ANSI_V && output.type == .keyUp && output.flags.contains(.maskCommand) ? 5_000 : 0
-                post(output, wait)
-            }
+            guestPaste(pasted)
+            for output in paste { post(output, Self.pasteWait(before: output)) }
             settle(Self.pasteSettleDelay)
+            for output in tail { post(output, 0) }
             return false
         }
 
@@ -849,6 +851,21 @@ final class KeyboardInput {
         if lower == "đ" { return CGKeyCode(kVK_ANSI_D) }
         guard let ascii = lower.decomposedStringWithCanonicalMapping.utf8.first else { return nil }
         return ansiLetters[ascii]
+    }
+
+    /// How long to pause before posting one of the ⌘V events: the guest needs the synced clipboard before ⌘
+    /// goes down, and a moment between V down and up. ⌘ is a modifier, so it comes as flagsChanged, not keyDown.
+    static func pasteWait(before event: CGEvent) -> useconds_t {
+        let key = event.getIntegerValueField(.keyboardEventKeycode)
+        if key == kVK_Command && event.type == .flagsChanged && event.flags.contains(.maskCommand) { return clipboardSyncDelay }
+        if key == kVK_ANSI_V && event.type == .keyUp && event.flags.contains(.maskCommand) { return 5_000 }
+        return 0
+    }
+
+    /// Splits text for a guest into what is pasted and the plain lowercase letters typed after it.
+    static func guestSplit(_ text: String) -> (pasted: String, typed: String) {
+        let typed = String(text.reversed().prefix { ("a"..."z").contains($0) }.reversed())
+        return (String(text.dropLast(typed.count)), typed)
     }
 
     /// ⌘V, letting go first of a V the app still sees held.
